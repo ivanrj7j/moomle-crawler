@@ -1,8 +1,14 @@
+from __future__ import annotations
+
 import asyncio
 from abc import ABC, abstractmethod
 from asyncio.queues import Queue
+from typing import TYPE_CHECKING
 
 from ..exceptions import AlreadyStarted
+
+if TYPE_CHECKING:
+    from ..context import Context
 
 
 class Worker(ABC):
@@ -14,12 +20,23 @@ class Worker(ABC):
         self.outQueue = Queue()
 
         self.completed = 0
+        self._context: Context | None = None
         self._tasks: list[asyncio.Task] = []
 
     def _taskDone(self):
         """Increment the completed item count and signal inQueue.task_done()."""
         self.completed += 1
         self.inQueue.task_done()
+
+    async def _log(
+        self,
+        message: str,
+        level: str = "INFO",
+        source: str = "worker",
+    ) -> None:
+        """Send a log entry to context.logger if configured."""
+        if self._context is not None and self._context.logger is not None:
+            await self._context.logger.log(message, level=level, source=source)
 
     async def _put(self, data):
         """Enqueue an item onto the worker's input queue."""
@@ -29,14 +46,15 @@ class Worker(ABC):
         """Enqueue a processed result onto the worker's output queue."""
         await self.outQueue.put(data)
 
-    async def start(self):
-        """Spawn the configured number of concurrent worker tasks.
+    async def start(self, context: Context | None = None):
+        """Store the shared context and spawn the configured number of worker tasks.
 
         Raises AlreadyStarted if worker tasks are already running.
         """
         if len(self._tasks) > 0:
             raise AlreadyStarted(f"There are {self._concurrency} tasks already")
 
+        self._context = context
         for workerID in range(self._concurrency):
             self._tasks.append(asyncio.create_task(self._process(workerID)))
 

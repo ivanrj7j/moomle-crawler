@@ -1,29 +1,33 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import src.config as config
 
 from ..crawler import Requester
 from ..exceptions import RequestFailed
-from .parser import ParserWorker
 from .worker import Worker
+
+if TYPE_CHECKING:
+    from ..context import Context
 
 
 class RequesterWorker(Worker):
     def __init__(
         self,
-        concurrency,
-        parserWorker: ParserWorker,
+        concurrency: int,
         timeout: float = config.TIMEOUT,
     ):
-        """Initialize the fetcher worker pool and link it to a downstream ParserWorker."""
+        """Initialize the fetcher worker pool with the given concurrency and request timeout."""
         super().__init__(concurrency)
-        self._parserWorker = parserWorker
         self._timeout = timeout
         self.requester = None
 
-    async def start(self):
+    async def start(self, context: Context | None = None):
         """Create the shared Requester session (if needed) and start concurrent fetch tasks."""
         if self.requester is None:
-            self.requester = Requester(timeout=self._timeout)
-        await super().start()
+            self.requester = Requester(timeout=self._timeout, context=context)
+        await super().start(context)
 
     async def stop(self):
         """Drain fetch tasks and close the shared Requester session."""
@@ -39,16 +43,24 @@ class RequesterWorker(Worker):
         await self.inQueue.put(url)
 
     async def _process(self, workerID: int):
-        """Continuously pop URLs, fetch HTML, and forward non-empty responses to ParserWorker."""
+        """Continuously pop URLs, fetch HTML, and forward non-empty responses to context.parserWorker."""
         while True:
             url = await self.inQueue.get()
             try:
                 content = await self.requester.request(url)
-                if content is not None:
-                    await self._parserWorker.postContent(content, url)
-            except RequestFailed:
-                pass  # TODO: log status (later: skip 404, retry/backoff 429 & 5xx)
-            except Exception:
-                pass  # TODO: log unexpected error
+                if (
+                    content is not None
+                    and self._context is not None
+                    and self._context.parserWorker is not None
+                ):
+                    await self._context.parserWorker.postContent(content, url)
+            except RequestFailed as error:
+                await self._log(str(error), level="WARNING", source="requester")
+            except Exception as error:
+                await self._log(
+                    f"Unexpected error for {url}: {type(error).__name__}: {error}",
+                    level="ERROR",
+                    source="requester",
+                )
             finally:
                 self._taskDone()

@@ -1,13 +1,25 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from aiohttp import ClientSession, ClientTimeout
 
 import src.config as config
 
 from ..exceptions import RequestFailed
 
+if TYPE_CHECKING:
+    from ..context import Context
+
 
 class Requester:
-    def __init__(self, timeout: float = config.TIMEOUT):
-        """Initialize an aiohttp ClientSession with default headers and request timeout."""
+    def __init__(
+        self,
+        timeout: float = config.TIMEOUT,
+        context: Context | None = None,
+    ):
+        """Initialize an aiohttp ClientSession with default headers, timeout, and optional context."""
+        self._context = context
         self.client = ClientSession(
             headers=config.DEFAULT_HEADERS,
             timeout=ClientTimeout(total=timeout),
@@ -28,9 +40,13 @@ class Requester:
                 )
         except RequestFailed:
             raise
-        except Exception:
-            pass
-            # TODO: Logger should log that
+        except Exception as error:
+            if self._context is not None and self._context.logger is not None:
+                await self._context.logger.log(
+                    f"Request error for {url}: {type(error).__name__}: {error}",
+                    level="ERROR",
+                    source="requester",
+                )
 
         return content
 

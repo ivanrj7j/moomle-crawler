@@ -3,6 +3,8 @@ import time
 from collections import deque
 from pathlib import Path
 
+from src.context import Context
+from src.logger import Logger
 from src.workers import Monitor, ParserWorker, RequesterWorker
 
 targetPages = 1000
@@ -77,8 +79,14 @@ async def main() -> None:
             seenUrls.add(cleanUrl)
             frontier.append(cleanUrl)
 
+    logger = Logger()
     parserWorker = ParserWorker(parserConcurrency)
-    requestWorker = RequesterWorker(requesterConcurrency, parserWorker)
+    requestWorker = RequesterWorker(requesterConcurrency)
+    context = Context(
+        logger=logger,
+        requestWorker=requestWorker,
+        parserWorker=parserWorker,
+    )
     parserMonitor = Monitor(parserWorker)
     requestMonitor = Monitor(requestWorker)
 
@@ -89,8 +97,8 @@ async def main() -> None:
     reporterTask: asyncio.Task | None = None
 
     try:
-        await parserWorker.start()
-        await requestWorker.start()
+        await parserWorker.start(context)
+        await requestWorker.start(context)
 
         reporterTask = asyncio.create_task(
             reportProgress(
@@ -145,9 +153,14 @@ async def main() -> None:
             await asyncio.gather(reporterTask, return_exceptions=True)
 
         # Stop immediately instead of draining extra buffered URLs beyond targetPages.
+        print(
+            f"Target reached ({parsedState['count']}/{targetPages}), "
+            "waiting for in-flight tasks..."
+        )
         discardPending(requestWorker.inQueue)
         await requestWorker.stop()
         await parserWorker.stop()
+        await logger.close()
 
     elapsed = time.perf_counter() - startTime
     pagesPerSec = parsedState["count"] / elapsed if elapsed > 0 else 0.0
