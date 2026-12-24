@@ -1,0 +1,111 @@
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: moomle-kafka
+    restart: unless-stopped
+    ports:
+      - "${KAFKA_PORT:-9094}:9094"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
+      # Omitting the host binds to all interfaces while avoiding KAFKA-18281 in Kafka 3.9.0
+      # (which rejects CONTROLLER://0.0.0.0:9093 during advertised-listener validation).
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:${KAFKA_PORT:-9094}
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: ${KAFKA_NUM_PARTITIONS:-4}
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Default ephemeral retention matching Moomle's 1-hour policy
+      KAFKA_LOG_RETENTION_MS: 3600000
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 60000
+    volumes:
+      - kafka_data:/tmp/kraft-combined-logs
+    networks:
+      - moomle
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  kafka-init:
+    image: apache/kafka:3.9.0
+    container_name: moomle-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        PARTITIONS=$${KAFKA_NUM_PARTITIONS:-4}
+        echo "Creating Moomle Kafka topics (partitions=$$PARTITIONS)..."
+
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic urls-to-crawl \
+          --partitions "$$PARTITIONS" \
+          --replication-factor 1
+
+        # Ephemeral 1-hour retention, capped at ~3.6 GB total across 4 partitions (~900 MB/partition)
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic raw-pages \
+          --partitions "$$PARTITIONS" \
+          --replication-factor 1 \
+          --config retention.ms=3600000 \
+          --config retention.bytes=900000000 \
+          --config cleanup.policy=delete
+
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic parsed-documents \
+          --partitions "$$PARTITIONS" \
+          --replication-factor 1
+
+        echo "Active topics:"
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+    environment:
+      KAFKA_NUM_PARTITIONS: ${KAFKA_NUM_PARTITIONS:-4}
+    networks:
+      - moomle
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: postgres-moomle
+    restart: unless-stopped
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-moomle}
+      POSTGRES_USER: ${POSTGRES_USER:-moomle}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      - moomle
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  kafka_data:
+  postgres_data:
+
+networks:
+  moomle:
+    driver: bridge
