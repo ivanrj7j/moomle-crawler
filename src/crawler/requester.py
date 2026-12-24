@@ -1,4 +1,4 @@
-from aiohttp import ClientSession
+from aiohttp import ClientSession, ClientTimeout
 
 import src.config as config
 
@@ -6,9 +6,12 @@ from ..exceptions import RequestFailed
 
 
 class Requester:
-    def __init__(self):
-        """Initialize an aiohttp ClientSession with default crawler headers."""
-        self.client = ClientSession(headers=config.DEFAULT_HEADERS)
+    def __init__(self, timeout: float = config.TIMEOUT):
+        """Initialize an aiohttp ClientSession with default headers and request timeout."""
+        self.client = ClientSession(
+            headers=config.DEFAULT_HEADERS,
+            timeout=ClientTimeout(total=timeout),
+        )
 
     async def request(self, url: str):
         """Fetch a URL and return its response text, or None on non-HTTP errors.

@@ -1,3 +1,5 @@
+import src.config as config
+
 from ..crawler import Requester
 from ..exceptions import RequestFailed
 from .parser import ParserWorker
@@ -5,16 +7,22 @@ from .worker import Worker
 
 
 class RequesterWorker(Worker):
-    def __init__(self, concurrency, parserWorker: ParserWorker):
+    def __init__(
+        self,
+        concurrency,
+        parserWorker: ParserWorker,
+        timeout: float = config.TIMEOUT,
+    ):
         """Initialize the fetcher worker pool and link it to a downstream ParserWorker."""
         super().__init__(concurrency)
         self._parserWorker = parserWorker
+        self._timeout = timeout
         self.requester = None
 
     async def start(self):
         """Create the shared Requester session (if needed) and start concurrent fetch tasks."""
         if self.requester is None:
-            self.requester = Requester()
+            self.requester = Requester(timeout=self._timeout)
         await super().start()
 
     async def stop(self):
