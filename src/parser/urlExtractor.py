@@ -12,7 +12,7 @@ class URLExtractor:
     def extract(self):
         anchors = self.parser.css("a")
         for anchor in anchors:
-            url = anchor.attributes["href"]
+            url = anchor.attributes.get("href")
             text = anchor.text().strip()
 
             url = self.urlParser.parse(self.url, url)
