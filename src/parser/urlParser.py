@@ -4,6 +4,7 @@ from urllib.parse import urljoin, urlparse
 
 class URLParser:
     def __init__(self):
+        """Compile URL blocker patterns (currently allows only English Wikipedia subdomains)."""
         self.specialBlockers = [
             re.compile(
                 r"^(?=https?://(?:[a-z0-9-]+\.)?wikipedia\.org/)(?!https?://en(?:\.m)?\.wikipedia\.org/).*$"
@@ -34,6 +35,7 @@ class URLParser:
         return urljoin(baseURL, relURL)
 
     def parse(self, currentURL: str, targetURL: str | None):
+        """Normalize and validate targetURL against currentURL, returning None if blocked or missing."""
         if targetURL is None:
             return None
 

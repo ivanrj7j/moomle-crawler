@@ -6,16 +6,19 @@ from .worker import Worker
 
 class RequesterWorker(Worker):
     def __init__(self, concurrency, parserWorker: ParserWorker):
+        """Initialize the fetcher worker pool and link it to a downstream ParserWorker."""
         super().__init__(concurrency)
         self._parserWorker = parserWorker
         self.requester = None
 
     async def start(self):
+        """Create the shared Requester session (if needed) and start concurrent fetch tasks."""
         if self.requester is None:
             self.requester = Requester()
         await super().start()
 
     async def stop(self):
+        """Drain fetch tasks and close the shared Requester session."""
         try:
             await super().stop()
         finally:
@@ -24,9 +27,11 @@ class RequesterWorker(Worker):
                 self.requester = None
 
     async def putURL(self, url):
+        """Enqueue a URL to be fetched."""
         await self.inQueue.put(url)
 
     async def _process(self, workerID: int):
+        """Continuously pop URLs, fetch HTML, and forward non-empty responses to ParserWorker."""
         while True:
             url = await self.inQueue.get()
             try:

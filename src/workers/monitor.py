@@ -5,6 +5,7 @@ from .worker import Worker
 
 class Monitor:
     def __init__(self, target: Worker):
+        """Attach a monitor to target and record initial timestamp and completion count."""
         self._target = target
         self._lastTime = time.perf_counter()
         self._lastCompleted = target.completed

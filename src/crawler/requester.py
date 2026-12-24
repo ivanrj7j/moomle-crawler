@@ -7,9 +7,14 @@ from ..exceptions import RequestFailed
 
 class Requester:
     def __init__(self):
+        """Initialize an aiohttp ClientSession with default crawler headers."""
         self.client = ClientSession(headers=config.DEFAULT_HEADERS)
 
     async def request(self, url: str):
+        """Fetch a URL and return its response text, or None on non-HTTP errors.
+
+        Raises RequestFailed for non-2xx HTTP responses.
+        """
         content = None
         try:
             async with self.client.get(url) as response:
@@ -27,4 +32,5 @@ class Requester:
         return content
 
     async def close(self):
+        """Close the underlying aiohttp ClientSession."""
         await self.client.close()
