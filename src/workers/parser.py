@@ -23,4 +23,4 @@ class ParserWorker(Worker):
             except Exception:
                 pass  # TODO: implement logging here
             finally:
-                self.inQueue.task_done()
+                self._taskDone()

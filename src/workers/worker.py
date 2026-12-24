@@ -12,7 +12,12 @@ class Worker(ABC):
         self.inQueue = Queue()
         self.outQueue = Queue()
 
+        self.completed = 0
         self._tasks: list[asyncio.Task] = []
+
+    def _taskDone(self):
+        self.completed += 1
+        self.inQueue.task_done()
 
     async def _put(self, data):
         await self.inQueue.put(data)

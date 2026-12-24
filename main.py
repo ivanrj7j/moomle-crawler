@@ -2,21 +2,21 @@ import asyncio
 import time
 from itertools import cycle
 
-from src.workers import ParserWorker, RequesterWorker
+from src.workers import Monitor, ParserWorker, RequesterWorker
 
 
-async def simulate_frontier(
-    request_worker: RequesterWorker,
+async def simulateFrontier(
+    requestWorker: RequesterWorker,
     urls: list[str],
     total: int,
     delay: float = 0.0,
 ) -> None:
     """Simulate a high-throughput frontier feeding URLs into RequesterWorker."""
     start = time.perf_counter()
-    url_stream = cycle(urls)
+    urlStream = cycle(urls)
 
     for _ in range(total):
-        await request_worker.putURL(next(url_stream))
+        await requestWorker.putURL(next(urlStream))
         if delay > 0:
             await asyncio.sleep(delay)
 
@@ -71,38 +71,59 @@ async def main():
         "https://www.billboard.com/artist/ariana-grande/",
     ]
 
-    total_requests = len(urls)
-    enqueue_delay = 0.01
+    totalRequests = len(urls)
+    enqueueDelay = 0.01
 
     parserWorker = ParserWorker(10)
     requestWorker = RequesterWorker(10, parserWorker)
+    parserMonitor = Monitor(parserWorker)
+    requestMonitor = Monitor(requestWorker)
 
-    start_time = time.perf_counter()
+    startTime = time.perf_counter()
+    requestDone = startTime
+    parserDone = startTime
     try:
         await parserWorker.start()
         await requestWorker.start()
 
-        await simulate_frontier(
+        await simulateFrontier(
             requestWorker,
             urls,
-            total=total_requests,
-            delay=enqueue_delay,
+            total=totalRequests,
+            delay=enqueueDelay,
         )
     finally:
         await requestWorker.stop()
-        await parserWorker.stop()
+        requestDone = time.perf_counter()
+        requestRate = requestMonitor.completionRate()
 
-    elapsed = time.perf_counter() - start_time
+        await parserWorker.stop()
+        parserDone = time.perf_counter()
+        parserRate = parserMonitor.completionRate()
+
+    requestElapsed = requestDone - startTime
+    parserTail = parserDone - requestDone
+    overallElapsed = parserDone - startTime
+
     items = list(parserWorker.outQueue._queue)
-    total_compressed = sum(len(compressed) for compressed, _ in items)
-    total_links = sum(len(extracted) for _, extracted in items)
-    pages_per_sec = len(items) / elapsed if elapsed > 0 else 0.0
+    totalCompressed = sum(len(compressed) for compressed, _ in items)
+    totalLinks = sum(len(extracted) for _, extracted in items)
+    pagesPerSec = len(items) / overallElapsed if overallElapsed > 0 else 0.0
 
     print(
-        f"Completed {len(items)}/{total_requests} pages in {elapsed:.2f}s "
-        f"({pages_per_sec:.2f} pages/sec) | "
-        f"compressed: {total_compressed / 1024:.1f} KB | "
-        f"extracted links: {total_links:,}"
+        f"Requester: {requestWorker.completed}/{totalRequests} done in "
+        f"{requestElapsed:.2f}s ({requestRate:.2f} req/s)"
+    )
+    print(
+        f"Parser:    {parserWorker.completed}/{requestWorker.completed} done | "
+        f"total wall: {overallElapsed:.2f}s | tail after requester: {parserTail:.2f}s "
+        f"({parserRate:.2f} pages/s)"
+    )
+    print(
+        f"Overall:   {len(items)}/{totalRequests} parsed in {overallElapsed:.2f}s "
+        f"({pagesPerSec:.2f} pages/sec) | "
+        f"compressed: {totalCompressed / 1024:.1f} KB | "
+        f"extracted links: {totalLinks:,}"
     )
 
 

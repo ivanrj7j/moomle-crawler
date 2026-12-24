@@ -38,4 +38,4 @@ class RequesterWorker(Worker):
             except Exception:
                 pass  # TODO: log unexpected error
             finally:
-                self.inQueue.task_done()
+                self._taskDone()
