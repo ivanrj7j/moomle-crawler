@@ -1,14 +1,16 @@
 from selectolax.lexbor import LexborHTMLParser
+
 from .urlParser import URLParser
 
+
 class URLExtractor:
-    def __init__(self, parser:LexborHTMLParser, url:str):
+    def __init__(self, parser: LexborHTMLParser, url: str):
         self.parser = parser
         self.urlParser = URLParser()
         self.url = url
 
     def extract(self):
-        anchors = self.parser.css('a')
+        anchors = self.parser.css("a")
         for anchor in anchors:
             url = anchor.attributes["href"]
             text = anchor.text().strip()

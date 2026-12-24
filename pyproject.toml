@@ -8,3 +8,20 @@ dependencies = [
     "aiohttp>=3.14.5",
     "selectolax>=1.0.2",
 ]
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.7.0",
+    "ruff>=0.17.8",
+]
+
+[tool.ruff.lint]
+select = ["I", "F", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src"]
+
+# Allow clean re-exports in __init__.py (e.g. `from .requester import Requester`)
+# without requiring __all__ or redundant `as` aliases.
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]

@@ -1,10 +1,11 @@
+from selectolax.lexbor import LexborHTMLParser
+
 from .compressor import Compressor
 from .urlExtractor import URLExtractor
-from selectolax.lexbor import LexborHTMLParser
 
 
 class Parser:
-    def __init__(self, content:str, url:str):
+    def __init__(self, content: str, url: str):
         self.content = content
         self.url = url
 
