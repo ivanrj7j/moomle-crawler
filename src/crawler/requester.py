@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 from aiohttp import ClientSession, ClientTimeout
 
@@ -35,6 +38,9 @@ class Requester:
             async with self.client.get(url) as response:
                 if response.status >= 200 and response.status < 300:
                     return await response.text()
+                if response.status == 429 and self._context is not None:
+                    host = urlparse(url).netloc.lower()
+                    self._context.rateLimitedHosts[host] = time.monotonic()
                 raise RequestFailed(
                     f"The request to {url} failed with status of {response.status}"
                 )
@@ -47,6 +53,11 @@ class Requester:
                     level="ERROR",
                     source="requester",
                 )
+        asyncio.create_task(
+            self._context.logger.log(
+                f"Successfully scraped content from {url}", source="requester"
+            )
+        )
 
         return content
 

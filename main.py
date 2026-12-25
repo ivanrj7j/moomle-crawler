@@ -1,16 +1,22 @@
 import asyncio
+import random
 import time
-from collections import deque
 from pathlib import Path
 
+import src.config as config
 from src.context import Context
+from src.frontier import URLFrontier
 from src.logger import Logger
 from src.workers import Monitor, ParserWorker, RequesterWorker
 
-targetPages = 1000
+targetDownloads = 1000
 requesterConcurrency = 50
 parserConcurrency = 20
-maxQueuedUrls = 200
+frontQueueCount = 3
+backQueueCount = requesterConcurrency * 3
+politenessDelay = config.POLITENESS_DELAY
+politenessCooldown = config.POLITENESS_COOLDOWN
+maxQueuedUrls = 5
 reportInterval = 2.0
 seedFile = Path("seed.txt")
 
@@ -42,43 +48,68 @@ def discardPending(queue: asyncio.Queue) -> None:
             break
 
 
+async def dispatchUrls(
+    frontier: URLFrontier,
+    requestWorker: RequesterWorker,
+) -> None:
+    """Pop ready URLs from URLFrontier and feed RequesterWorker with tight buffering."""
+    while True:
+        if requestWorker.inQueue.qsize() >= maxQueuedUrls:
+            await asyncio.sleep(0.01)
+            continue
+        url = await frontier.pop()
+        await requestWorker.putURL(url)
+
+
+async def enqueueDiscovered(
+    parserWorker: ParserWorker,
+    frontier: URLFrontier,
+    stats: dict[str, int],
+) -> None:
+    """Continuously drain parserWorker.outQueue and enqueue discovered URLs immediately."""
+    while True:
+        compressed, extracted = await parserWorker.outQueue.get()
+        try:
+            stats["parsed"] += 1
+            stats["compressed"] += len(compressed)
+            stats["links"] += len(extracted)
+
+            for discoveredUrl, _ in extracted:
+                cleanUrl = normalizeUrl(discoveredUrl)
+                if cleanUrl is not None:
+                    frontier.push(cleanUrl, random.randrange(frontQueueCount))
+        finally:
+            parserWorker.outQueue.task_done()
+
+
 async def reportProgress(
     requestMonitor: Monitor,
     parserMonitor: Monitor,
     requestWorker: RequesterWorker,
-    parserWorker: ParserWorker,
-    parsedState: dict[str, int],
-    seenUrls: set[str],
-    frontier: deque[str],
+    frontier: URLFrontier,
+    context: Context,
+    stats: dict[str, int],
     startTime: float,
 ) -> None:
-    """Print queue sizes, jobs done, and task rates at a fixed interval."""
+    """Print queue sizes, jobs done, 429-throttled hosts, and task rates at a fixed interval."""
     while True:
         await asyncio.sleep(reportInterval)
         elapsed = time.perf_counter() - startTime
         reqRate = requestMonitor.completionRate()
         parseRate = parserMonitor.completionRate()
+        politeHosts = len(frontier.politeFrontier.hostMap)
+        politeCap = frontier.politeFrontier.b
         print(
             f"[{elapsed:6.1f}s] "
-            f"Parsed: {parsedState['count']}/{targetPages} | "
-            f"Req done: {requestWorker.completed} (q={requestMonitor.queueSize()}, {reqRate:5.1f}/s) | "
-            f"Parse done: {parserWorker.completed} (q={parserMonitor.queueSize()}, {parseRate:5.1f}/s) | "
-            f"Frontier: {len(frontier):,} | Seen: {len(seenUrls):,}"
+            f"Downloads: {requestWorker.completed}/{targetDownloads} ({reqRate:5.1f}/s, q={requestMonitor.queueSize()}) | "
+            f"Parsed: {stats['parsed']} (q={parserMonitor.queueSize()}, {parseRate:5.1f}/s) | "
+            f"Fast: {len(frontier.fastQueue):,} | Polite: {politeHosts}/{politeCap} | "
+            f"429s: {len(context.rateLimitedHosts)} | Seen: {len(frontier.seen):,}"
         )
 
 
 async def main() -> None:
-    """Crawl from seed URLs, feeding discovered links back until targetPages are parsed."""
-    seedUrls = loadSeeds(seedFile)
-    seenUrls: set[str] = set()
-    frontier: deque[str] = deque()
-
-    for rawUrl in seedUrls:
-        cleanUrl = normalizeUrl(rawUrl)
-        if cleanUrl is not None and cleanUrl not in seenUrls:
-            seenUrls.add(cleanUrl)
-            frontier.append(cleanUrl)
-
+    """Crawl from seed URLs using URLFrontier and stop at targetDownloads."""
     logger = Logger()
     parserWorker = ParserWorker(parserConcurrency)
     requestWorker = RequesterWorker(requesterConcurrency)
@@ -87,91 +118,108 @@ async def main() -> None:
         requestWorker=requestWorker,
         parserWorker=parserWorker,
     )
+    frontier = URLFrontier(
+        context=context,
+        f=frontQueueCount,
+        b=backQueueCount,
+        politenessDelay=politenessDelay,
+        cooldown=politenessCooldown,
+    )
+
+    for rawUrl in loadSeeds(seedFile):
+        cleanUrl = normalizeUrl(rawUrl)
+        if cleanUrl is not None:
+            frontier.push(cleanUrl, random.randrange(frontQueueCount))
+
     parserMonitor = Monitor(parserWorker)
     requestMonitor = Monitor(requestWorker)
 
-    parsedState = {"count": 0}
-    totalCompressed = 0
-    totalLinks = 0
+    stats = {"parsed": 0, "compressed": 0, "links": 0}
     startTime = time.perf_counter()
+    downloadDoneTime = startTime
     reporterTask: asyncio.Task | None = None
+    dispatchTask: asyncio.Task | None = None
+    enqueueTask: asyncio.Task | None = None
 
     try:
         await parserWorker.start(context)
         await requestWorker.start(context)
 
+        enqueueTask = asyncio.create_task(
+            enqueueDiscovered(parserWorker, frontier, stats)
+        )
+        dispatchTask = asyncio.create_task(dispatchUrls(frontier, requestWorker))
         reporterTask = asyncio.create_task(
             reportProgress(
                 requestMonitor,
                 parserMonitor,
                 requestWorker,
-                parserWorker,
-                parsedState,
-                seenUrls,
                 frontier,
+                context,
+                stats,
                 startTime,
             )
         )
 
-        # Seed initial batch into RequesterWorker.
-        while frontier and requestMonitor.queueSize() < maxQueuedUrls:
-            await requestWorker.putURL(frontier.popleft())
-
-        while parsedState["count"] < targetPages:
-            # Top up RequesterWorker from discovered frontier URLs.
-            while frontier and requestMonitor.queueSize() < maxQueuedUrls:
-                await requestWorker.putURL(frontier.popleft())
-
-            try:
-                compressed, extracted = await asyncio.wait_for(
-                    parserWorker.outQueue.get(), timeout=1.0
-                )
-            except TimeoutError:
-                # Stop if the entire pipeline has completely run dry.
-                if (
-                    not frontier
-                    and requestWorker.inQueue.empty()
-                    and parserWorker.inQueue.empty()
-                    and parserWorker.outQueue.empty()
-                ):
+        # Stop right when targetDownloads is reached for an accurate speed measurement.
+        idleTicks = 0
+        while requestWorker.completed < targetDownloads:
+            await asyncio.sleep(0.05)
+            isDry = (
+                frontier.isEmpty()
+                and requestWorker.inQueue.empty()
+                and parserWorker.inQueue.empty()
+                and parserWorker.outQueue.empty()
+            )
+            if isDry:
+                idleTicks += 1
+                if idleTicks >= 20:
                     break
-                continue
+            else:
+                idleTicks = 0
 
-            parserWorker.outQueue.task_done()
-            parsedState["count"] += 1
-            totalCompressed += len(compressed)
-            totalLinks += len(extracted)
-
-            for discoveredUrl, _ in extracted:
-                cleanUrl = normalizeUrl(discoveredUrl)
-                if cleanUrl is not None and cleanUrl not in seenUrls:
-                    seenUrls.add(cleanUrl)
-                    frontier.append(cleanUrl)
+        downloadDoneTime = time.perf_counter()
     finally:
-        if reporterTask is not None:
-            reporterTask.cancel()
-            await asyncio.gather(reporterTask, return_exceptions=True)
+        for task in (dispatchTask, reporterTask):
+            if task is not None:
+                task.cancel()
+        await asyncio.gather(
+            *(t for t in (dispatchTask, reporterTask) if t is not None),
+            return_exceptions=True,
+        )
 
-        # Stop immediately instead of draining extra buffered URLs beyond targetPages.
         print(
-            f"Target reached ({parsedState['count']}/{targetPages}), "
+            f"Target reached ({requestWorker.completed}/{targetDownloads} downloads), "
             "waiting for in-flight tasks..."
         )
         discardPending(requestWorker.inQueue)
         await requestWorker.stop()
         await parserWorker.stop()
+
+        if enqueueTask is not None:
+            await parserWorker.outQueue.join()
+            enqueueTask.cancel()
+            await asyncio.gather(enqueueTask, return_exceptions=True)
+
         await logger.close()
 
-    elapsed = time.perf_counter() - startTime
-    pagesPerSec = parsedState["count"] / elapsed if elapsed > 0 else 0.0
+    downloadElapsed = downloadDoneTime - startTime
+    totalElapsed = time.perf_counter() - startTime
+    downloadSpeed = (
+        requestWorker.completed / downloadElapsed if downloadElapsed > 0 else 0.0
+    )
+    parseSpeed = stats["parsed"] / totalElapsed if totalElapsed > 0 else 0.0
+
     print(
-        f"Done: {parsedState['count']}/{targetPages} parsed in {elapsed:.2f}s "
-        f"({pagesPerSec:.2f} pages/sec) | "
-        f"Req done: {requestWorker.completed} | "
-        f"Parse done: {parserWorker.completed} | "
-        f"Unique URLs seen: {len(seenUrls):,} | "
-        f"Compressed: {totalCompressed / 1024:.1f} KB | "
-        f"Links extracted: {totalLinks:,}"
+        f"Downloads: {requestWorker.completed}/{targetDownloads} in {downloadElapsed:.2f}s "
+        f"({downloadSpeed:.2f} req/sec)"
+    )
+    print(
+        f"Pipeline:  {stats['parsed']} parsed in {totalElapsed:.2f}s "
+        f"({parseSpeed:.2f} pages/sec) | "
+        f"Unique URLs seen: {len(frontier.seen):,} | "
+        f"Compressed: {stats['compressed'] / 1024:.1f} KB | "
+        f"Links extracted: {stats['links']:,}"
     )
 
 
