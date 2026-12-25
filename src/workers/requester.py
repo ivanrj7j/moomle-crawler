@@ -50,13 +50,16 @@ class RequesterWorker(Worker):
             url, fromPolite = await self.inQueue.get()
             requeued = False
             try:
+                rawHost = urlparse(url).netloc.lower().split(":", 1)[0]
+                if self._context is not None and rawHost in self._context.deadHosts:
+                    requeued = True
+                    continue
+
                 if (
                     not fromPolite
                     and self._context is not None
                     and self._context.frontier is not None
-                    and self._context.frontier.isRateLimited(
-                        groupHost(urlparse(url).netloc)
-                    )
+                    and self._context.frontier.isRateLimited(groupHost(rawHost))
                 ):
                     # Host got 429'd while this fast URL waited in inQueue; defer to Mercator.
                     self._context.frontier.requeuePolite(url)

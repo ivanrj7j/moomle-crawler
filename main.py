@@ -10,7 +10,7 @@ from src.logger import Logger
 from src.workers import Monitor, ParserWorker, RequesterWorker
 
 targetDownloads = 1000
-runLabel = "urlparser-fix-lowprio-archives"
+runLabel = "dead-hosts-cache"
 requesterConcurrency = 50
 parserConcurrency = 50
 frontQueueCount = 3
@@ -114,7 +114,8 @@ async def reportProgress(
             f"Reqs: {requestWorker.completed} (q={requestMonitor.queueSize()}, {reqRate:5.1f}/s) | "
             f"Fast: {fastCount:,} | Low: {len(frontier.lowPriorityQueue):,} | "
             f"Polite: {politeTotal:,} (f={politeFront:,}, b={politeBack:,}, h={politeHosts}/{politeCap}) | "
-            f"429s: {len(context.rateLimitedHosts)} | Seen: {len(frontier.seen):,}"
+            f"429s: {len(context.rateLimitedHosts)} | Dead: {len(context.deadHosts)} | "
+            f"Seen: {len(frontier.seen):,}"
         )
         print(line)
         await logger.log(line, source="monitor")

@@ -20,3 +20,4 @@ class Context:
     parserWorker: ParserWorker | None = None
     frontier: URLFrontier | None = None
     rateLimitedHosts: dict[str, float] = field(default_factory=dict)
+    deadHosts: set[str] = field(default_factory=set)

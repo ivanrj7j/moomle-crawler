@@ -91,6 +91,9 @@ class URLFrontier:
 
         self.seen.add(seenKey)
         netloc = urlparse(url).netloc.lower().split(":", 1)[0]
+        if netloc in self._context.deadHosts:
+            return
+
         host = groupHost(netloc)
         if self._context.rateLimitedHosts and self.isRateLimited(host):
             self.politeFrontier.push(url, priority, host=host, dedup=False)
@@ -145,8 +148,14 @@ class URLFrontier:
                 pickPolite = False
             elif self.lowPriorityQueue:
                 hasRateLimits = bool(self._context.rateLimitedHosts)
+                hasDeadHosts = bool(self._context.deadHosts)
                 while self.lowPriorityQueue:
                     url, host, priority = self.lowPriorityQueue.popleft()
+                    if hasDeadHosts and (
+                        urlparse(url).netloc.lower().split(":", 1)[0]
+                        in self._context.deadHosts
+                    ):
+                        continue
                     if hasRateLimits and self.isRateLimited(host):
                         self.politeFrontier.push(
                             url, priority, host=host, dedup=False, notify=False
@@ -173,8 +182,14 @@ class URLFrontier:
 
             # Drain any consecutive demoted fast URLs without re-running the outer loop.
             hasRateLimits = bool(self._context.rateLimitedHosts)
+            hasDeadHosts = bool(self._context.deadHosts)
             while self.fastQueue:
                 url, host, priority = self.fastQueue.popleft()
+                if hasDeadHosts and (
+                    urlparse(url).netloc.lower().split(":", 1)[0]
+                    in self._context.deadHosts
+                ):
+                    continue
                 if hasRateLimits and self.isRateLimited(host):
                     self.politeFrontier.push(
                         url, priority, host=host, dedup=False, notify=False

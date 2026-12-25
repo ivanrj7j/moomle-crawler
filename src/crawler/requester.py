@@ -4,7 +4,7 @@ import time
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import ClientConnectorDNSError, ClientSession, ClientTimeout
 
 import src.config as config
 
@@ -57,6 +57,17 @@ class Requester:
                 )
         except RequestFailed:
             raise
+        except ClientConnectorDNSError as error:
+            if self._context is not None:
+                rawHost = urlparse(url).netloc.lower().split(":", 1)[0]
+                if rawHost:
+                    self._context.deadHosts.add(rawHost)
+            if self._context is not None and self._context.logger is not None:
+                await self._context.logger.log(
+                    f"Request error for {url}: {type(error).__name__}: {error}",
+                    level="ERROR",
+                    source="requester",
+                )
         except Exception as error:
             if self._context is not None and self._context.logger is not None:
                 await self._context.logger.log(
