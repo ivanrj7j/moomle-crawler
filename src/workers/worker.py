@@ -52,7 +52,7 @@ class Worker(ABC):
         Raises AlreadyStarted if worker tasks are already running.
         """
         if len(self._tasks) > 0:
-            raise AlreadyStarted(f"There are {self._concurrency} tasks already")
+            raise AlreadyStarted(f"There are {len(self._tasks)} tasks already")
 
         self._context = context
         for workerID in range(self._concurrency):

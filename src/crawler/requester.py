@@ -42,7 +42,7 @@ class Requester:
                         t in contentType for t in ("text/html", "application/xhtml+xml")
                     ):
                         return None
-                    text = await response.text()
+                    text = await response.text(errors="replace")
                     if self._context is not None and self._context.logger is not None:
                         await self._context.logger.log(
                             f"Successfully scraped content from {url}",
