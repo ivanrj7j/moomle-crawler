@@ -27,6 +27,7 @@ class MercatorFrontier:
         self.back: list[deque[tuple[str, str]]] = [deque() for _ in range(b)]
         self.hostMap: dict[str, int] = {}
         self.backHost: list[str | None] = [None] * b
+        self._nextAllowed: dict[str, float] = {}
         self.idleBack: deque[int] = deque(range(b))
         self.minHeap: list[tuple[float, int]] = []
         self.seen: set[bytes] = set()
@@ -73,7 +74,9 @@ class MercatorFrontier:
 
         resolvedHost = host if host is not None else groupHost(urlparse(url).netloc)
         self.front[priority].append((url, resolvedHost))
-        if self.idleBack:
+        # Only claim an idle back queue for a host that is not already mapped, so
+        # already-active hosts keep their priority ordering in front queues.
+        if self.idleBack and resolvedHost not in self.hostMap:
             self._refill(self.idleBack.popleft())
         if notify:
             self._wakeup.set()
@@ -97,7 +100,8 @@ class MercatorFrontier:
                 self.back[backID].append((url, host))
                 self.hostMap[host] = backID
                 self.backHost[backID] = host
-                heapq.heappush(self.minHeap, (time.monotonic(), backID))
+                readyAt = max(time.monotonic(), self._nextAllowed.get(host, 0.0))
+                heapq.heappush(self.minHeap, (readyAt, backID))
                 self._wakeup.set()
                 return
 
@@ -105,13 +109,16 @@ class MercatorFrontier:
         """Pop the ready head URL immediately (caller must ensure minHeap[0][0] <= now)."""
         _, backID = heapq.heappop(self.minHeap)
         url, _ = self.back[backID].popleft()
+        host = self.backHost[backID]
+        nextAllowed = now + self.politenessDelay
+        if host is not None:
+            self._nextAllowed[host] = nextAllowed
 
         if self.back[backID]:
-            heapq.heappush(self.minHeap, (now + self.politenessDelay, backID))
+            heapq.heappush(self.minHeap, (nextAllowed, backID))
         else:
-            oldHost = self.backHost[backID]
-            if oldHost is not None:
-                self.hostMap.pop(oldHost, None)
+            if host is not None:
+                self.hostMap.pop(host, None)
             self._refill(backID)
 
         return url

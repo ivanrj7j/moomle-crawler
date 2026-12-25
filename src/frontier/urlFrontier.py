@@ -75,12 +75,21 @@ class URLFrontier:
         self.politeFrontier.push(url, priority, host=host, dedup=False)
         self._wakeup.set()
 
+    def _seenKey(self, url: str) -> str:
+        """Lowercase only scheme and host so duplicate domains deduplicate while paths stay exact."""
+        scheme, sep, rest = url.partition("://")
+        if not sep:
+            return url
+        authority, slash, path = rest.partition("/")
+        return f"{scheme.lower()}://{authority.lower()}{slash}{path}"
+
     def push(self, url: str, priority: int = 0) -> None:
         """Deduplicate url and route it to MercatorFrontier (if 429'd) or the fast queue."""
-        if url in self.seen:
+        seenKey = self._seenKey(url)
+        if seenKey in self.seen:
             return
 
-        self.seen.add(url)
+        self.seen.add(seenKey)
         netloc = urlparse(url).netloc.lower().split(":", 1)[0]
         host = groupHost(netloc)
         if self._context.rateLimitedHosts and self.isRateLimited(host):
