@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import time
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -30,7 +29,7 @@ class Requester:
         )
 
     async def request(self, url: str):
-        """Fetch a URL and return its response text, or None on non-HTTP errors.
+        """Fetch an HTML URL and return its text, or None on non-HTML or non-HTTP errors.
 
         Raises RequestFailed for non-2xx HTTP responses.
         """
@@ -38,7 +37,18 @@ class Requester:
         try:
             async with self.client.get(url) as response:
                 if response.status >= 200 and response.status < 300:
-                    return await response.text()
+                    contentType = response.headers.get("Content-Type", "").lower()
+                    if contentType and not any(
+                        t in contentType for t in ("text/html", "application/xhtml+xml")
+                    ):
+                        return None
+                    text = await response.text()
+                    if self._context is not None and self._context.logger is not None:
+                        await self._context.logger.log(
+                            f"Successfully scraped content from {url}",
+                            source="requester",
+                        )
+                    return text
                 if response.status == 429 and self._context is not None:
                     host = groupHost(urlparse(url).netloc)
                     self._context.rateLimitedHosts[host] = time.monotonic()
@@ -54,11 +64,6 @@ class Requester:
                     level="ERROR",
                     source="requester",
                 )
-        asyncio.create_task(
-            self._context.logger.log(
-                f"Successfully scraped content from {url}", source="requester"
-            )
-        )
 
         return content
 

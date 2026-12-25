@@ -11,7 +11,7 @@ from src.workers import Monitor, ParserWorker, RequesterWorker
 
 targetDownloads = 1000
 requesterConcurrency = 50
-parserConcurrency = 20
+parserConcurrency = 50
 frontQueueCount = 3
 backQueueCount = requesterConcurrency * 3
 politenessDelay = config.POLITENESS_DELAY
@@ -101,8 +101,8 @@ async def reportProgress(
         politeCap = frontier.politeFrontier.b
         print(
             f"[{elapsed:6.1f}s] "
-            f"Downloads: {requestWorker.completed}/{targetDownloads} ({reqRate:5.1f}/s, q={requestMonitor.queueSize()}) | "
-            f"Parsed: {stats['parsed']} (q={parserMonitor.queueSize()}, {parseRate:5.1f}/s) | "
+            f"Parsed: {stats['parsed']}/{targetDownloads} (q={parserMonitor.queueSize()}, {parseRate:5.1f}/s) | "
+            f"Reqs: {requestWorker.completed} ({reqRate:5.1f}/s, q={requestMonitor.queueSize()}) | "
             f"Fast: {len(frontier.fastQueue):,} | Polite: {politeHosts}/{politeCap} | "
             f"429s: {len(context.rateLimitedHosts)} | Seen: {len(frontier.seen):,}"
         )
@@ -142,6 +142,10 @@ async def main() -> None:
     enqueueTask: asyncio.Task | None = None
 
     try:
+        await logger.log(
+            f"Crawler starting (target={targetDownloads}, seeds={frontier.size()})",
+            source="main",
+        )
         await parserWorker.start(context)
         await requestWorker.start(context)
 
@@ -161,9 +165,9 @@ async def main() -> None:
             )
         )
 
-        # Stop right when targetDownloads is reached for an accurate speed measurement.
+        # Stop right when stats["parsed"] reaches targetDownloads.
         idleTicks = 0
-        while requestWorker.completed < targetDownloads:
+        while stats["parsed"] < targetDownloads:
             await asyncio.sleep(0.05)
             isDry = (
                 frontier.isEmpty()
@@ -189,7 +193,7 @@ async def main() -> None:
         )
 
         print(
-            f"Target reached ({requestWorker.completed}/{targetDownloads} downloads), "
+            f"Target reached ({stats['parsed']}/{targetDownloads} parsed), "
             "waiting for in-flight tasks..."
         )
         discardPending(requestWorker.inQueue)
@@ -201,6 +205,10 @@ async def main() -> None:
             enqueueTask.cancel()
             await asyncio.gather(enqueueTask, return_exceptions=True)
 
+        await logger.log(
+            f"Crawler stopping (parsed={stats['parsed']}, reqs={requestWorker.completed}, seen={len(frontier.seen)})",
+            source="main",
+        )
         await logger.close()
 
     downloadElapsed = downloadDoneTime - startTime
@@ -211,11 +219,12 @@ async def main() -> None:
     parseSpeed = stats["parsed"] / totalElapsed if totalElapsed > 0 else 0.0
 
     print(
-        f"Downloads: {requestWorker.completed}/{targetDownloads} in {downloadElapsed:.2f}s "
-        f"({downloadSpeed:.2f} req/sec)"
+        f"Parsed:   {stats['parsed']}/{targetDownloads} in {downloadElapsed:.2f}s "
+        f"({stats['parsed'] / downloadElapsed if downloadElapsed > 0 else 0.0:.2f} pages/sec) | "
+        f"Downloads: {requestWorker.completed} ({downloadSpeed:.2f} req/sec)"
     )
     print(
-        f"Pipeline:  {stats['parsed']} parsed in {totalElapsed:.2f}s "
+        f"Pipeline: {requestWorker.completed} reqs | {stats['parsed']} total parsed in {totalElapsed:.2f}s "
         f"({parseSpeed:.2f} pages/sec) | "
         f"Unique URLs seen: {len(frontier.seen):,} | "
         f"Compressed: {stats['compressed'] / 1024:.1f} KB | "
