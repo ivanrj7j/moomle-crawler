@@ -10,6 +10,7 @@ from aiohttp import ClientSession, ClientTimeout
 import src.config as config
 
 from ..exceptions import RequestFailed
+from ..frontier.hostUtils import groupHost
 
 if TYPE_CHECKING:
     from ..context import Context
@@ -39,7 +40,7 @@ class Requester:
                 if response.status >= 200 and response.status < 300:
                     return await response.text()
                 if response.status == 429 and self._context is not None:
-                    host = urlparse(url).netloc.lower()
+                    host = groupHost(urlparse(url).netloc)
                     self._context.rateLimitedHosts[host] = time.monotonic()
                 raise RequestFailed(
                     f"The request to {url} failed with status of {response.status}"

@@ -1,15 +1,61 @@
 import re
+from pathlib import Path
 from urllib.parse import urljoin, urlparse
+
+_CHUNK_SIZE = 50
+_UNSAFE_TO_MERGE = re.compile(r"\\[1-9]|\(\?P[<=]")
+_BLACKLIST_CACHE: dict[
+    tuple[Path, int], tuple[list[re.Pattern[str]], list[re.Pattern[str]]]
+] = {}
 
 
 class URLParser:
-    def __init__(self):
-        """Compile URL blocker patterns (currently allows only English Wikipedia subdomains)."""
-        self.specialBlockers = [
-            re.compile(
-                r"^(?=https?://(?:[a-z0-9-]+\.)?wikipedia\.org/)(?!https?://en(?:\.m)?\.wikipedia\.org/).*$"
-            )
+    def __init__(self, blacklistPath: str | Path = "blacklist.txt"):
+        """Load and compile URL blocker regex patterns from blacklistPath."""
+        self.specialBlockers, self._fastBlockers = self._loadBlockers(
+            Path(blacklistPath)
+        )
+
+    def _loadBlockers(
+        self, path: Path
+    ) -> tuple[list[re.Pattern[str]], list[re.Pattern[str]]]:
+        """Read patterns verbatim, validate each one, and group safe ones into fast chunks."""
+        resolved = path.resolve()
+        mtimeNs = resolved.stat().st_mtime_ns
+        cacheKey = (resolved, mtimeNs)
+        cached = _BLACKLIST_CACHE.get(cacheKey)
+        if cached is not None:
+            return cached
+
+        compiled: list[re.Pattern[str]] = []
+        standalone: list[re.Pattern[str]] = []
+        mergeable: list[str] = []
+
+        for lineNo, line in enumerate(
+            resolved.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            try:
+                pattern = re.compile(stripped)
+            except re.error as error:
+                raise re.error(f"{resolved}:{lineNo}: {error}") from error
+            compiled.append(pattern)
+            if _UNSAFE_TO_MERGE.search(stripped):
+                standalone.append(pattern)
+            else:
+                mergeable.append(stripped)
+
+        fastBlockers: list[re.Pattern[str]] = [
+            re.compile("|".join(f"(?:{p})" for p in mergeable[i : i + _CHUNK_SIZE]))
+            for i in range(0, len(mergeable), _CHUNK_SIZE)
         ]
+        fastBlockers.extend(standalone)
+
+        result = (compiled, fastBlockers)
+        _BLACKLIST_CACHE[cacheKey] = result
+        return result
 
     def _getBaseURL(self, url: str) -> str:
         """Return the scheme + netloc (e.g., 'https://en.wikipedia.org')."""
@@ -39,8 +85,8 @@ class URLParser:
         if targetURL is None:
             return None
 
-        for blocker in self.specialBlockers:
-            if re.match(blocker, targetURL):
+        for blocker in self._fastBlockers:
+            if blocker.match(targetURL):
                 return None
 
         if self._isAbsolute(targetURL):

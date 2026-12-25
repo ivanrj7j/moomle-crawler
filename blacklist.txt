@@ -1,0 +1,29 @@
+# One regex pattern per line. Blank lines and lines starting with '#' are ignored.
+
+# Allow only English Wikipedia subdomains (en / en.m).
+^(?=https?://(?:[a-z0-9-]+\.)?wikipedia\.org/)(?!https?://en(?:\.m)?\.wikipedia\.org/).*$
+
+# Allow only English subdomains on other Wikimedia sister projects.
+^(?=https?://(?:[a-z0-9-]+\.)?(?:wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity)\.org/)(?!https?://en(?:\.m)?\.(?:wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity)\.org/).*$
+
+# Block utility / multilingual Wikimedia subdomains that trigger 429s without article content.
+^https?://(?:donate|species|foundation|meta|incubator|office|outreach|wikitech|phabricator)\.wikimedia\.org(?:/|$)
+
+# Allow only English subdomains on Euronews and Khan Academy.
+^(?=https?://(?:[a-z0-9-]+\.)?(?:euronews\.com|khanacademy\.org)(?:/|$))(?!https?://(?:www|en)\.(?:euronews\.com|khanacademy\.org)(?:/|$)|https?://(?:euronews\.com|khanacademy\.org)(?:/|$)).*$
+
+# Block known non-English sister domains.
+^https?://(?:[a-z0-9-]+\.)?aljazeera\.net(?:/|$)
+^https?://ciencia\.nasa\.gov(?:/|$)
+
+# Allow only /en (not any other 2-letter language code) on multilingual path sites.
+^(?=https?://(?:www\.)?(?:dw\.com|france24\.com|un\.org|unesco\.org|louvre\.fr|cdc\.gov)/[a-z]{2}(?:/|$|\?))(?!https?://(?:www\.)?(?:dw\.com|france24\.com|un\.org|unesco\.org|louvre\.fr|cdc\.gov)/en(?:/|$|\?)).*$
+^https?://(?:www\.)?cdc\.gov/spanish(?:/|$)
+
+# Allow only English sections on BBC (blocks /mundo/, /hindi/, /arabic/, etc.).
+^(?=https?://(?:www\.)?bbc\.com/.)(?!https?://(?:www\.)?bbc\.com/(?:news|sport|culture|travel|business|innovation|earth|video|audio|live|weather|future|reel|worklife|arts|home)(?:/|$|\?)).*$
+
+# Skip non-article Wikimedia utility/media pages and JS-heavy social shells.
+^https?://(?:[a-z0-9-]+\.)?(?:wikipedia|wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity)\.org/wiki/(?:Special|File):
+^https?://(?:[a-z0-9-]+\.)?(?:wikipedia|wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity)\.org/w/index\.php\?.*(?:action=|title=Special:)
+^https?://(?:[a-z0-9-]+\.)?tiktok\.com(?:/|$)

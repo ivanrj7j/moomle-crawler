@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 import src.config as config
 
+from .hostUtils import groupHost
 from .mercatorFrontier import MercatorFrontier
 
 if TYPE_CHECKING:
@@ -59,7 +60,7 @@ class URLFrontier:
             return
 
         self.seen.add(itemHash)
-        host = urlparse(url).netloc.lower()
+        host = groupHost(urlparse(url).netloc)
         if self._isRateLimited(host):
             self.politeFrontier.push(url, priority)
         else:
@@ -120,7 +121,7 @@ class URLFrontier:
                 return await self.politeFrontier.pop()
 
             url, priority = self.fastQueue.popleft()
-            host = urlparse(url).netloc.lower()
+            host = groupHost(urlparse(url).netloc)
             if self._isRateLimited(host):
                 # Host received a 429 after this URL was queued; demote to Mercator.
                 self.politeFrontier.push(url, priority)

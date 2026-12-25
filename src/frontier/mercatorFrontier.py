@@ -8,6 +8,8 @@ from urllib.parse import urlparse
 
 import src.config as config
 
+from .hostUtils import groupHost
+
 
 class MercatorFrontier:
     def __init__(
@@ -77,7 +79,7 @@ class MercatorFrontier:
             weights = [self.fPriority[i] for i in nonEmpty]
             frontID = random.choices(nonEmpty, weights=weights, k=1)[0]
             url = self.front[frontID].popleft()
-            host = urlparse(url).netloc.lower()
+            host = groupHost(urlparse(url).netloc)
 
             if host in self.hostMap:
                 self.back[self.hostMap[host]].append(url)
