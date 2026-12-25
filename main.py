@@ -10,11 +10,12 @@ from src.logger import Logger
 from src.workers import Monitor, ParserWorker, RequesterWorker
 
 targetDownloads = 1000
-runLabel = "frontier-opt-no-ratio"
+runLabel = "frontier-opt-4to1-ratio"
 requesterConcurrency = 50
 parserConcurrency = 50
 frontQueueCount = 3
 backQueueCount = requesterConcurrency * 3
+fastPerPolite = config.FAST_REQUEST_RATIO
 politenessDelay = config.POLITENESS_DELAY
 politenessCooldown = config.POLITENESS_COOLDOWN
 maxQueuedUrls = 5
@@ -87,26 +88,36 @@ async def reportProgress(
     requestMonitor: Monitor,
     parserMonitor: Monitor,
     requestWorker: RequesterWorker,
+    parserWorker: ParserWorker,
     frontier: URLFrontier,
     context: Context,
+    logger: Logger,
     stats: dict[str, int],
     startTime: float,
 ) -> None:
-    """Print queue sizes, jobs done, 429-throttled hosts, and task rates at a fixed interval."""
+    """Print and log exact queue sizes, jobs done, 429 hosts, and task rates at a fixed interval."""
     while True:
         await asyncio.sleep(reportInterval)
         elapsed = time.perf_counter() - startTime
         reqRate = requestMonitor.completionRate()
         parseRate = parserMonitor.completionRate()
+        fastCount = len(frontier.fastQueue)
+        politeFront = sum(len(q) for q in frontier.politeFrontier.front)
+        politeBack = sum(len(q) for q in frontier.politeFrontier.back)
+        politeTotal = politeFront + politeBack
         politeHosts = len(frontier.politeFrontier.hostMap)
         politeCap = frontier.politeFrontier.b
-        print(
+        outQ = parserWorker.outQueue.qsize()
+        line = (
             f"[{elapsed:6.1f}s] "
-            f"Parsed: {stats['parsed']}/{targetDownloads} (q={parserMonitor.queueSize()}, {parseRate:5.1f}/s) | "
-            f"Reqs: {requestWorker.completed} ({reqRate:5.1f}/s, q={requestMonitor.queueSize()}) | "
-            f"Fast: {len(frontier.fastQueue):,} | Polite: {politeHosts}/{politeCap} | "
+            f"Parsed: {stats['parsed']}/{targetDownloads} (q={parserMonitor.queueSize()}, out={outQ}, {parseRate:5.1f}/s) | "
+            f"Reqs: {requestWorker.completed} (q={requestMonitor.queueSize()}, {reqRate:5.1f}/s) | "
+            f"Fast: {fastCount:,} | "
+            f"Polite: {politeTotal:,} (f={politeFront:,}, b={politeBack:,}, h={politeHosts}/{politeCap}) | "
             f"429s: {len(context.rateLimitedHosts)} | Seen: {len(frontier.seen):,}"
         )
+        print(line)
+        await logger.log(line, source="monitor")
 
 
 async def main() -> None:
@@ -125,6 +136,7 @@ async def main() -> None:
         b=backQueueCount,
         politenessDelay=politenessDelay,
         cooldown=politenessCooldown,
+        fastPerPolite=fastPerPolite,
     )
     context.frontier = frontier
 
@@ -147,7 +159,8 @@ async def main() -> None:
         await logger.log(
             f"Crawler starting [{runLabel}] (target={targetDownloads}, seeds={frontier.size()}, "
             f"reqConc={requesterConcurrency}, parseConc={parserConcurrency}, "
-            f"maxQ={maxQueuedUrls}, politeDelay={politenessDelay}, cooldown={politenessCooldown})",
+            f"maxQ={maxQueuedUrls}, ratio={fastPerPolite}:1, "
+            f"politeDelay={politenessDelay}, cooldown={politenessCooldown})",
             source="main",
         )
         await parserWorker.start(context)
@@ -162,8 +175,10 @@ async def main() -> None:
                 requestMonitor,
                 parserMonitor,
                 requestWorker,
+                parserWorker,
                 frontier,
                 context,
+                logger,
                 stats,
                 startTime,
             )

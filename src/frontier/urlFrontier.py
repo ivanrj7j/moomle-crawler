@@ -26,10 +26,12 @@ class URLFrontier:
         fPriority: list[float] | None = None,
         politenessDelay: float = config.POLITENESS_DELAY,
         cooldown: float = config.POLITENESS_COOLDOWN,
+        fastPerPolite: int = config.FAST_REQUEST_RATIO,
     ):
         """Initialize the fast FIFO queue, Mercator polite frontier, and shared seen set."""
         self._context = context
         self._cooldown = cooldown
+        self._fastPerPolite = max(1, fastPerPolite)
         self.fastQueue: deque[tuple[str, str, int]] = deque()
         self.politeFrontier = MercatorFrontier(
             f=f,
@@ -39,7 +41,7 @@ class URLFrontier:
         )
         self.seen: set[str] = set()
         self._wakeup = asyncio.Event()
-        self._lastWasPolite = True
+        self._fastStreak = 0
 
     def isRateLimited(self, host: str) -> bool:
         """Return True if host is still within its 429 cooldown; expire stale entries."""
@@ -91,12 +93,12 @@ class URLFrontier:
         return not self.fastQueue and not self.politeFrontier.minHeap
 
     async def pop(self) -> str:
-        """Return the next URL using 1:1 interleaving between fast and ready polite queues."""
+        """Return the next URL using fastPerPolite:1 interleaving between fast and polite queues."""
         url, _ = await self.popWithSource()
         return url
 
     async def popWithSource(self) -> tuple[str, bool]:
-        """Return (url, fromPolite) using 1:1 interleaving between fast and ready polite queues.
+        """Return (url, fromPolite) favoring fast URLs at fastPerPolite:1 when both are ready.
 
         Lazily demotes consecutive fast-queue URLs whose host was rate-limited after enqueueing.
         """
@@ -106,7 +108,7 @@ class URLFrontier:
             politeReady = self._politeReady(now)
 
             if hasFast and politeReady:
-                pickPolite = not self._lastWasPolite
+                pickPolite = self._fastStreak >= self._fastPerPolite
             elif politeReady:
                 pickPolite = True
             elif hasFast:
@@ -125,7 +127,7 @@ class URLFrontier:
                 continue
 
             if pickPolite:
-                self._lastWasPolite = True
+                self._fastStreak = 0
                 return self.politeFrontier.popReadyNow(now), True
 
             # Drain any consecutive demoted fast URLs without re-running the outer loop.
@@ -137,5 +139,5 @@ class URLFrontier:
                         url, priority, host=host, dedup=False, notify=False
                     )
                     continue
-                self._lastWasPolite = False
+                self._fastStreak += 1
                 return url, False
