@@ -81,18 +81,20 @@ class URLParser:
         return urljoin(baseURL, relURL)
 
     def parse(self, currentURL: str, targetURL: str | None):
-        """Normalize and validate targetURL against currentURL, returning None if blocked or missing."""
+        """Resolve targetURL against currentURL, then filter it against blacklist patterns."""
         if targetURL is None:
             return None
 
+        if self._isAbsolute(targetURL):
+            resolved = targetURL
+        elif self._isRelative(targetURL):
+            resolved = self._combine(currentURL, targetURL)
+        else:
+            return None
+
+        # Check blockers AFTER resolving so relative links (e.g. /wiki/Special:...) match ^https?:// rules.
         for blocker in self._fastBlockers:
-            if blocker.match(targetURL):
+            if blocker.match(resolved):
                 return None
 
-        if self._isAbsolute(targetURL):
-            return targetURL
-
-        if self._isRelative(targetURL):
-            return self._combine(currentURL, targetURL)
-
-        return None
+        return resolved

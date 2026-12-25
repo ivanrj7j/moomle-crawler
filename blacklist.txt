@@ -24,6 +24,6 @@
 ^(?=https?://(?:www\.)?bbc\.com/.)(?!https?://(?:www\.)?bbc\.com/(?:news|sport|culture|travel|business|innovation|earth|video|audio|live|weather|future|reel|worklife|arts|home)(?:/|$|\?)).*$
 
 # Skip non-article Wikimedia utility/media pages and JS-heavy social shells.
-^https?://(?:[a-z0-9-]+\.)?(?:wikipedia|wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity)\.org/wiki/(?:Special|File):
-^https?://(?:[a-z0-9-]+\.)?(?:wikipedia|wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity)\.org/w/index\.php\?.*(?:action=|title=Special:)
+^https?://(?:[a-z0-9-]+\.)?(?:wikipedia|wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity|wikidata)\.org/wiki/(?:Special|File):
+^https?://(?:[a-z0-9-]+\.)?(?:wikipedia|wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity|wikidata)\.org/w/index\.php\?.*(?:action=|title=Special:)
 ^https?://(?:[a-z0-9-]+\.)?tiktok\.com(?:/|$)

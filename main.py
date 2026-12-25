@@ -10,7 +10,7 @@ from src.logger import Logger
 from src.workers import Monitor, ParserWorker, RequesterWorker
 
 targetDownloads = 1000
-runLabel = "frontier-opt-4to1-ratio"
+runLabel = "urlparser-fix-lowprio-archives"
 requesterConcurrency = 50
 parserConcurrency = 50
 frontQueueCount = 3
@@ -112,7 +112,7 @@ async def reportProgress(
             f"[{elapsed:6.1f}s] "
             f"Parsed: {stats['parsed']}/{targetDownloads} (q={parserMonitor.queueSize()}, out={outQ}, {parseRate:5.1f}/s) | "
             f"Reqs: {requestWorker.completed} (q={requestMonitor.queueSize()}, {reqRate:5.1f}/s) | "
-            f"Fast: {fastCount:,} | "
+            f"Fast: {fastCount:,} | Low: {len(frontier.lowPriorityQueue):,} | "
             f"Polite: {politeTotal:,} (f={politeFront:,}, b={politeBack:,}, h={politeHosts}/{politeCap}) | "
             f"429s: {len(context.rateLimitedHosts)} | Seen: {len(frontier.seen):,}"
         )

@@ -14,9 +14,22 @@ from .mercatorFrontier import MercatorFrontier
 if TYPE_CHECKING:
     from ..context import Context
 
+_LOW_PRIORITY_HOSTS = {
+    "archive.org",
+    "ghostarchive.org",
+    "books.google.com",
+    "doi.org",
+    "jstor.org",
+    "oxforddnb.com",
+    "oed.com",
+    "zenodo.org",
+    "worldcat.org",
+    "aleph.nkp.cz",
+}
+
 
 class URLFrontier:
-    """Hybrid frontier: fast FIFO queue by default, Mercator politeness for 429'd hosts."""
+    """Hybrid frontier: fast FIFO queue, Mercator politeness for 429s, low-priority slow queue."""
 
     def __init__(
         self,
@@ -28,11 +41,12 @@ class URLFrontier:
         cooldown: float = config.POLITENESS_COOLDOWN,
         fastPerPolite: int = config.FAST_REQUEST_RATIO,
     ):
-        """Initialize the fast FIFO queue, Mercator polite frontier, and shared seen set."""
+        """Initialize the fast FIFO queue, low-priority queue, Mercator frontier, and seen set."""
         self._context = context
         self._cooldown = cooldown
         self._fastPerPolite = max(1, fastPerPolite)
         self.fastQueue: deque[tuple[str, str, int]] = deque()
+        self.lowPriorityQueue: deque[tuple[str, str, int]] = deque()
         self.politeFrontier = MercatorFrontier(
             f=f,
             b=b,
@@ -67,9 +81,12 @@ class URLFrontier:
             return
 
         self.seen.add(url)
-        host = groupHost(urlparse(url).netloc)
+        netloc = urlparse(url).netloc.lower().split(":", 1)[0]
+        host = groupHost(netloc)
         if self._context.rateLimitedHosts and self.isRateLimited(host):
             self.politeFrontier.push(url, priority, host=host, dedup=False)
+        elif netloc in _LOW_PRIORITY_HOSTS or host in _LOW_PRIORITY_HOSTS:
+            self.lowPriorityQueue.append((url, host, priority))
         else:
             self.fastQueue.append((url, host, priority))
 
@@ -83,14 +100,18 @@ class URLFrontier:
         )
 
     def size(self) -> int:
-        """Return total URLs waiting across both the fast queue and MercatorFrontier."""
+        """Return total URLs waiting across fast, low-priority, and Mercator queues."""
         frontTotal = sum(len(q) for q in self.politeFrontier.front)
         backTotal = sum(len(q) for q in self.politeFrontier.back)
-        return len(self.fastQueue) + frontTotal + backTotal
+        return len(self.fastQueue) + len(self.lowPriorityQueue) + frontTotal + backTotal
 
     def isEmpty(self) -> bool:
-        """Return True when neither queue holds any pending URLs."""
-        return not self.fastQueue and not self.politeFrontier.minHeap
+        """Return True when no queue holds any pending URLs."""
+        return (
+            not self.fastQueue
+            and not self.lowPriorityQueue
+            and not self.politeFrontier.minHeap
+        )
 
     async def pop(self) -> str:
         """Return the next URL using fastPerPolite:1 interleaving between fast and polite queues."""
@@ -113,6 +134,17 @@ class URLFrontier:
                 pickPolite = True
             elif hasFast:
                 pickPolite = False
+            elif self.lowPriorityQueue:
+                hasRateLimits = bool(self._context.rateLimitedHosts)
+                while self.lowPriorityQueue:
+                    url, host, priority = self.lowPriorityQueue.popleft()
+                    if hasRateLimits and self.isRateLimited(host):
+                        self.politeFrontier.push(
+                            url, priority, host=host, dedup=False, notify=False
+                        )
+                        continue
+                    return url, False
+                continue
             else:
                 self._wakeup.clear()
                 if self.politeFrontier.minHeap:
