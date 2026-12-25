@@ -30,18 +30,18 @@ class URLFrontier:
         """Initialize the fast FIFO queue, Mercator polite frontier, and shared seen set."""
         self._context = context
         self._cooldown = cooldown
-        self.fastQueue: deque[tuple[str, int]] = deque()
+        self.fastQueue: deque[tuple[str, str, int]] = deque()
         self.politeFrontier = MercatorFrontier(
             f=f,
             b=b,
             fPriority=fPriority,
             politenessDelay=politenessDelay,
         )
-        self.seen: set[bytes] = set()
+        self.seen: set[str] = set()
         self._wakeup = asyncio.Event()
         self._lastWasPolite = True
 
-    def _isRateLimited(self, host: str) -> bool:
+    def isRateLimited(self, host: str) -> bool:
         """Return True if host is still within its 429 cooldown; expire stale entries."""
         last429 = self._context.rateLimitedHosts.get(host)
         if last429 is None:
@@ -53,18 +53,23 @@ class URLFrontier:
 
         return True
 
+    def requeuePolite(self, url: str, priority: int = 0) -> None:
+        """Move an already-seen URL back into MercatorFrontier without re-checking seen."""
+        host = groupHost(urlparse(url).netloc)
+        self.politeFrontier.push(url, priority, host=host, dedup=False)
+        self._wakeup.set()
+
     def push(self, url: str, priority: int = 0) -> None:
         """Deduplicate url and route it to MercatorFrontier (if 429'd) or the fast queue."""
-        itemHash = url  # TODO: FInd a fast and memory efficient way to store it
-        if itemHash in self.seen:
+        if url in self.seen:
             return
 
-        self.seen.add(itemHash)
+        self.seen.add(url)
         host = groupHost(urlparse(url).netloc)
-        if self._isRateLimited(host):
-            self.politeFrontier.push(url, priority)
+        if self._context.rateLimitedHosts and self.isRateLimited(host):
+            self.politeFrontier.push(url, priority, host=host, dedup=False)
         else:
-            self.fastQueue.append((url, priority))
+            self.fastQueue.append((url, host, priority))
 
         self._wakeup.set()
 
@@ -83,14 +88,17 @@ class URLFrontier:
 
     def isEmpty(self) -> bool:
         """Return True when neither queue holds any pending URLs."""
-        return (
-            not self.fastQueue and not self.politeFrontier.minHeap and self.size() == 0
-        )
+        return not self.fastQueue and not self.politeFrontier.minHeap
 
     async def pop(self) -> str:
-        """Return the next URL using 1:1 interleaving between fast and ready polite queues.
+        """Return the next URL using 1:1 interleaving between fast and ready polite queues."""
+        url, _ = await self.popWithSource()
+        return url
 
-        Lazily demotes fast-queue URLs whose host was rate-limited after enqueueing.
+    async def popWithSource(self) -> tuple[str, bool]:
+        """Return (url, fromPolite) using 1:1 interleaving between fast and ready polite queues.
+
+        Lazily demotes consecutive fast-queue URLs whose host was rate-limited after enqueueing.
         """
         while True:
             now = time.monotonic()
@@ -106,7 +114,7 @@ class URLFrontier:
             else:
                 self._wakeup.clear()
                 if self.politeFrontier.minHeap:
-                    wait = self.politeFrontier.minHeap[0][0] - time.monotonic()
+                    wait = self.politeFrontier.minHeap[0][0] - now
                     if wait > 0:
                         try:
                             await asyncio.wait_for(self._wakeup.wait(), timeout=wait)
@@ -118,14 +126,16 @@ class URLFrontier:
 
             if pickPolite:
                 self._lastWasPolite = True
-                return await self.politeFrontier.pop()
+                return self.politeFrontier.popReadyNow(now), True
 
-            url, priority = self.fastQueue.popleft()
-            host = groupHost(urlparse(url).netloc)
-            if self._isRateLimited(host):
-                # Host received a 429 after this URL was queued; demote to Mercator.
-                self.politeFrontier.push(url, priority)
-                continue
-
-            self._lastWasPolite = False
-            return url
+            # Drain any consecutive demoted fast URLs without re-running the outer loop.
+            hasRateLimits = bool(self._context.rateLimitedHosts)
+            while self.fastQueue:
+                url, host, priority = self.fastQueue.popleft()
+                if hasRateLimits and self.isRateLimited(host):
+                    self.politeFrontier.push(
+                        url, priority, host=host, dedup=False, notify=False
+                    )
+                    continue
+                self._lastWasPolite = False
+                return url, False

@@ -10,6 +10,7 @@ from src.logger import Logger
 from src.workers import Monitor, ParserWorker, RequesterWorker
 
 targetDownloads = 1000
+runLabel = "frontier-opt-no-ratio"
 requesterConcurrency = 50
 parserConcurrency = 50
 frontQueueCount = 3
@@ -57,8 +58,8 @@ async def dispatchUrls(
         if requestWorker.inQueue.qsize() >= maxQueuedUrls:
             await asyncio.sleep(0.01)
             continue
-        url = await frontier.pop()
-        await requestWorker.putURL(url)
+        url, fromPolite = await frontier.popWithSource()
+        await requestWorker.putURL(url, fromPolite=fromPolite)
 
 
 async def enqueueDiscovered(
@@ -125,6 +126,7 @@ async def main() -> None:
         politenessDelay=politenessDelay,
         cooldown=politenessCooldown,
     )
+    context.frontier = frontier
 
     for rawUrl in loadSeeds(seedFile):
         cleanUrl = normalizeUrl(rawUrl)
@@ -143,7 +145,9 @@ async def main() -> None:
 
     try:
         await logger.log(
-            f"Crawler starting (target={targetDownloads}, seeds={frontier.size()})",
+            f"Crawler starting [{runLabel}] (target={targetDownloads}, seeds={frontier.size()}, "
+            f"reqConc={requesterConcurrency}, parseConc={parserConcurrency}, "
+            f"maxQ={maxQueuedUrls}, politeDelay={politenessDelay}, cooldown={politenessCooldown})",
             source="main",
         )
         await parserWorker.start(context)

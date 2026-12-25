@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 import src.config as config
 
 from ..crawler import Requester
 from ..exceptions import RequestFailed
+from ..frontier.hostUtils import groupHost
 from .worker import Worker
 
 if TYPE_CHECKING:
@@ -38,15 +40,29 @@ class RequesterWorker(Worker):
                 await self.requester.close()
                 self.requester = None
 
-    async def putURL(self, url):
-        """Enqueue a URL to be fetched."""
-        await self.inQueue.put(url)
+    async def putURL(self, url: str, fromPolite: bool = False):
+        """Enqueue a URL to be fetched, flagging whether it already waited in Mercator."""
+        await self.inQueue.put((url, fromPolite))
 
     async def _process(self, workerID: int):
         """Continuously pop URLs, fetch HTML, and forward non-empty responses to context.parserWorker."""
         while True:
-            url = await self.inQueue.get()
+            url, fromPolite = await self.inQueue.get()
+            requeued = False
             try:
+                if (
+                    not fromPolite
+                    and self._context is not None
+                    and self._context.frontier is not None
+                    and self._context.frontier.isRateLimited(
+                        groupHost(urlparse(url).netloc)
+                    )
+                ):
+                    # Host got 429'd while this fast URL waited in inQueue; defer to Mercator.
+                    self._context.frontier.requeuePolite(url)
+                    requeued = True
+                    continue
+
                 content = await self.requester.request(url)
                 if (
                     content is not None
@@ -63,4 +79,7 @@ class RequesterWorker(Worker):
                     source="requester",
                 )
             finally:
-                self._taskDone()
+                if requeued:
+                    self.inQueue.task_done()
+                else:
+                    self._taskDone()

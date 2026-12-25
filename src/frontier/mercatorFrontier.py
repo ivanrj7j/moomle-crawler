@@ -23,8 +23,8 @@ class MercatorFrontier:
         self.f = f
         self.b = b
         self.politenessDelay = politenessDelay
-        self.front: list[deque[str]] = [deque() for _ in range(f)]
-        self.back: list[deque[str]] = [deque() for _ in range(b)]
+        self.front: list[deque[tuple[str, str]]] = [deque() for _ in range(f)]
+        self.back: list[deque[tuple[str, str]]] = [deque() for _ in range(b)]
         self.hostMap: dict[str, int] = {}
         self.backHost: list[str | None] = [None] * b
         self.idleBack: deque[int] = deque(range(b))
@@ -52,19 +52,30 @@ class MercatorFrontier:
 
         self.fPriority = fPriority
 
-    def push(self, url: str, priority: int):
+    def push(
+        self,
+        url: str,
+        priority: int,
+        host: str | None = None,
+        dedup: bool = True,
+        notify: bool = True,
+    ):
+        """Queue url (and optional precomputed host) into front[priority]."""
         if priority < 0 or priority >= self.f:
             raise IndexError(
                 f"Priority should be between 0(Highest) and {self.f - 1}(Lowest)"
             )
 
-        itemHash = url  # TODO: find a fast, memory efficient way to do this
-        if itemHash not in self.seen:
-            target = self.front[priority]
-            target.append(url)
-            self.seen.add(itemHash)
-            if self.idleBack:
-                self._refill(self.idleBack.popleft())
+        if dedup:
+            if url in self.seen:
+                return
+            self.seen.add(url)
+
+        resolvedHost = host if host is not None else groupHost(urlparse(url).netloc)
+        self.front[priority].append((url, resolvedHost))
+        if self.idleBack:
+            self._refill(self.idleBack.popleft())
+        if notify:
             self._wakeup.set()
 
     def _refill(self, backID: int) -> None:
@@ -78,18 +89,32 @@ class MercatorFrontier:
 
             weights = [self.fPriority[i] for i in nonEmpty]
             frontID = random.choices(nonEmpty, weights=weights, k=1)[0]
-            url = self.front[frontID].popleft()
-            host = groupHost(urlparse(url).netloc)
+            url, host = self.front[frontID].popleft()
 
             if host in self.hostMap:
-                self.back[self.hostMap[host]].append(url)
+                self.back[self.hostMap[host]].append((url, host))
             else:
-                self.back[backID].append(url)
+                self.back[backID].append((url, host))
                 self.hostMap[host] = backID
                 self.backHost[backID] = host
                 heapq.heappush(self.minHeap, (time.monotonic(), backID))
                 self._wakeup.set()
                 return
+
+    def popReadyNow(self, now: float) -> str:
+        """Pop the ready head URL immediately (caller must ensure minHeap[0][0] <= now)."""
+        _, backID = heapq.heappop(self.minHeap)
+        url, _ = self.back[backID].popleft()
+
+        if self.back[backID]:
+            heapq.heappush(self.minHeap, (now + self.politenessDelay, backID))
+        else:
+            oldHost = self.backHost[backID]
+            if oldHost is not None:
+                self.hostMap.pop(oldHost, None)
+            self._refill(backID)
+
+        return url
 
     async def pop(self) -> str:
         """Wait for the soonest-ready back queue, return its next URL, and reschedule or refill."""
@@ -99,8 +124,9 @@ class MercatorFrontier:
                 await self._wakeup.wait()
                 continue
 
-            readyAt, backID = self.minHeap[0]
-            wait = readyAt - time.monotonic()
+            now = time.monotonic()
+            readyAt, _ = self.minHeap[0]
+            wait = readyAt - now
             if wait > 0:
                 self._wakeup.clear()
                 try:
@@ -109,17 +135,4 @@ class MercatorFrontier:
                     pass
                 continue
 
-            heapq.heappop(self.minHeap)
-            url = self.back[backID].popleft()
-
-            if self.back[backID]:
-                heapq.heappush(
-                    self.minHeap, (time.monotonic() + self.politenessDelay, backID)
-                )
-            else:
-                oldHost = self.backHost[backID]
-                if oldHost is not None:
-                    self.hostMap.pop(oldHost, None)
-                self._refill(backID)
-
-            return url
+            return self.popReadyNow(now)
