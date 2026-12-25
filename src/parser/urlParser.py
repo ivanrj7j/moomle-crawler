@@ -38,7 +38,7 @@ class URLParser:
             if not stripped or stripped.startswith("#"):
                 continue
             try:
-                pattern = re.compile(stripped)
+                pattern = re.compile(stripped, re.IGNORECASE)
             except re.error as error:
                 raise re.error(f"{resolved}:{lineNo}: {error}") from error
             compiled.append(pattern)
@@ -48,7 +48,10 @@ class URLParser:
                 mergeable.append(stripped)
 
         fastBlockers: list[re.Pattern[str]] = [
-            re.compile("|".join(f"(?:{p})" for p in mergeable[i : i + _CHUNK_SIZE]))
+            re.compile(
+                "|".join(f"(?:{p})" for p in mergeable[i : i + _CHUNK_SIZE]),
+                re.IGNORECASE,
+            )
             for i in range(0, len(mergeable), _CHUNK_SIZE)
         ]
         fastBlockers.extend(standalone)
@@ -74,23 +77,31 @@ class URLParser:
         return not self._isAbsolute(url)
 
     def _combine(self, url: str, relURL: str) -> str:
-        """Extract the base URL from `url` and join `relURL` onto it."""
-        baseURL = self._getBaseURL(url)
-        if not baseURL:
+        """Resolve `relURL` relative to `url`, preserving the current directory path."""
+        if not self._getBaseURL(url):
             raise ValueError(f"Could not extract a base URL from: {url!r}")
-        return urljoin(baseURL, relURL)
+        return urljoin(url, relURL)
 
     def parse(self, currentURL: str, targetURL: str | None):
-        """Resolve targetURL against currentURL, then filter it against blacklist patterns."""
-        if targetURL is None:
+        """Resolve targetURL against currentURL, keep only http(s), and apply blacklist patterns."""
+        if not targetURL:
             return None
 
-        if self._isAbsolute(targetURL):
-            resolved = targetURL
-        elif self._isRelative(targetURL):
-            resolved = self._combine(currentURL, targetURL)
+        cleaned = targetURL.strip()
+        if not cleaned or cleaned.startswith("#"):
+            return None
+
+        if self._isAbsolute(cleaned):
+            resolved = cleaned
+        elif self._isRelative(cleaned):
+            resolved = self._combine(currentURL, cleaned)
         else:
             return None
+
+        if not resolved.lower().startswith(("http://", "https://")):
+            return None
+
+        resolved = resolved.split("#", 1)[0]
 
         # Check blockers AFTER resolving so relative links (e.g. /wiki/Special:...) match ^https?:// rules.
         for blocker in self._fastBlockers:
