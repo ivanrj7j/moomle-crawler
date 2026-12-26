@@ -49,6 +49,8 @@ class RequesterWorker(Worker):
         while True:
             url, fromPolite = await self.inQueue.get()
             requeued = False
+            startedAt: float | None = None
+            hadError = False
             try:
                 rawHost = urlparse(url).netloc.lower().split(":", 1)[0]
                 if self._context is not None and rawHost in self._context.deadHosts:
@@ -66,6 +68,7 @@ class RequesterWorker(Worker):
                     requeued = True
                     continue
 
+                startedAt = self._markBusy(workerID, url)
                 content = await self.requester.request(url)
                 if (
                     content is not None
@@ -74,14 +77,18 @@ class RequesterWorker(Worker):
                 ):
                     await self._context.parserWorker.postContent(content, url)
             except RequestFailed as error:
+                hadError = True
                 await self._log(str(error), level="WARNING", source="requester")
             except Exception as error:
+                hadError = True
                 await self._log(
                     f"Unexpected error for {url}: {type(error).__name__}: {error}",
                     level="ERROR",
                     source="requester",
                 )
             finally:
+                if startedAt is not None:
+                    self._markIdle(workerID, startedAt, error=hadError)
                 if requeued:
                     self.inQueue.task_done()
                 else:

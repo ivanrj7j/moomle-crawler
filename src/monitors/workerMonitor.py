@@ -1,9 +1,9 @@
 import time
 
-from .worker import Worker
+from ..workers.worker import Worker
 
 
-class Monitor:
+class WorkerMonitor:
     def __init__(self, target: Worker):
         """Attach a monitor to target and record initial timestamp and completion count."""
         self._target = target

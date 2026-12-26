@@ -1,14 +1,30 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from abc import ABC, abstractmethod
 from asyncio.queues import Queue
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..exceptions import AlreadyStarted
 
 if TYPE_CHECKING:
     from ..context import Context
+
+
+@dataclass(slots=True)
+class WorkerStat:
+    """Per-worker live state and cumulative timing counters."""
+
+    workerID: int
+    busy: bool = False
+    currentUrl: str | None = None
+    startedAt: float | None = None
+    completed: int = 0
+    errors: int = 0
+    busySec: float = 0.0
+    cpuSec: float = 0.0
 
 
 class Worker(ABC):
@@ -20,8 +36,39 @@ class Worker(ABC):
         self.outQueue = Queue()
 
         self.completed = 0
+        self.workerStats: list[WorkerStat] = [
+            WorkerStat(workerID=i) for i in range(concurrency)
+        ]
         self._context: Context | None = None
         self._tasks: list[asyncio.Task] = []
+
+    def _markBusy(self, workerID: int, url: str) -> float:
+        """Mark workerID busy on url and return the perf_counter start timestamp."""
+        now = time.perf_counter()
+        stat = self.workerStats[workerID]
+        stat.busy = True
+        stat.currentUrl = url
+        stat.startedAt = now
+        return now
+
+    def _markIdle(
+        self,
+        workerID: int,
+        startedAt: float,
+        error: bool = False,
+        cpuDelta: float = 0.0,
+    ) -> None:
+        """Mark workerID idle and accumulate wall busy time, CPU time, and outcome counts."""
+        stat = self.workerStats[workerID]
+        stat.busySec += time.perf_counter() - startedAt
+        stat.cpuSec += cpuDelta
+        if error:
+            stat.errors += 1
+        else:
+            stat.completed += 1
+        stat.busy = False
+        stat.currentUrl = None
+        stat.startedAt = None
 
     def _taskDone(self):
         """Increment the completed item count and signal inQueue.task_done()."""

@@ -7,7 +7,8 @@ import src.config as config
 from src.context import Context
 from src.frontier import URLFrontier
 from src.logger import Logger
-from src.workers import Monitor, ParserWorker, RequesterWorker
+from src.monitors import ResourceMonitor
+from src.workers import ParserWorker, RequesterWorker
 
 targetDownloads = 10000
 runLabel = "fast-window-50"
@@ -81,40 +82,62 @@ async def enqueueDiscovered(
 
 
 async def reportProgress(
-    requestMonitor: Monitor,
-    parserMonitor: Monitor,
-    requestWorker: RequesterWorker,
-    parserWorker: ParserWorker,
-    frontier: URLFrontier,
-    context: Context,
+    resourceMonitor: ResourceMonitor,
     logger: Logger,
     stats: dict[str, int],
-    startTime: float,
 ) -> None:
-    """Print and log exact queue sizes, jobs done, 429 hosts, and task rates at a fixed interval."""
+    """Print and log a compact progress line with resource, worker, and frontier stats."""
     while True:
         await asyncio.sleep(reportInterval)
-        elapsed = time.perf_counter() - startTime
-        reqRate = requestMonitor.completionRate()
-        parseRate = parserMonitor.completionRate()
-        fastCount = frontier.fastCount
-        politeFront = sum(len(q) for q in frontier.politeFrontier.front)
-        politeBack = sum(len(q) for q in frontier.politeFrontier.back)
-        politeTotal = politeFront + politeBack
-        politeHosts = len(frontier.politeFrontier.hostMap)
-        politeCap = frontier.politeFrontier.b
-        outQ = parserWorker.outQueue.qsize()
+        snap = resourceMonitor.snapshot()
+        cpu = snap["cpu"]
+        mem = snap["memory"]
+        net = snap["network"]
+        loopInfo = snap["eventLoop"]
+        reqW = snap["workers"]["requester"]
+        parseW = snap["workers"]["parser"]
+        fr = snap["frontier"]
+
+        oldest = reqW["oldestInFlight"]
+        oldestStr = (
+            f" max={oldest['elapsedSec']:.1f}s {oldest['host']}" if oldest else ""
+        )
         line = (
-            f"[{elapsed:6.1f}s] "
-            f"Parsed: {stats['parsed']}/{targetDownloads} (q={parserMonitor.queueSize()}, out={outQ}, {parseRate:5.1f}/s) | "
-            f"Reqs: {requestWorker.completed} (q={requestMonitor.queueSize()}, {reqRate:5.1f}/s) | "
-            f"Fast: {fastCount:,} (h={frontier.fastHostCount:,}) | Low: {len(frontier.lowPriorityQueue):,} | "
-            f"Polite: {politeTotal:,} (f={politeFront:,}, b={politeBack:,}, h={politeHosts}/{politeCap}) | "
-            f"429s: {len(context.rateLimitedHosts)} | Dead: {len(context.deadHosts)} | "
-            f"Seen: {len(frontier.seen):,}"
+            f"[{snap['elapsedSec']:6.1f}s] "
+            f"Parsed: {stats['parsed']}/{targetDownloads} (q={parseW['inQueue']}, out={parseW['outQueue']}, {parseW['completedRate']:5.1f}/s) | "
+            f"Reqs: {reqW['completed']} (q={reqW['inQueue']}, {reqW['completedRate']:5.1f}/s) | "
+            f"ReqW: {reqW['busyCount']}/{reqW['concurrency']} ({reqW['utilPct']:.0f}%{oldestStr}) | "
+            f"ParseW: {parseW['busyCount']}/{parseW['concurrency']} ({parseW['utilPct']:.0f}%, cpu={parseW['cpuPct']:.0f}%) | "
+            f"CPU: {cpu['processPct']:.0f}%/{cpu['processNormalizedPct']:.0f}% | "
+            f"RAM: {mem['rssMb']:.0f}MB | "
+            f"Net: {net['openConnections']}s {net['recvRateKbps']:.0f}KB/s | "
+            f"Loop: {loopInfo['lagMaxMs']:.1f}ms | "
+            f"Fast: {fr['fastUrls']:,} (h={fr['fastHosts']:,}) | Low: {fr['lowUrls']:,} | "
+            f"Polite: {fr['politeTotal']:,} (f={fr['politeFront']:,}, b={fr['politeBack']:,}, h={fr['politeHosts']}/{fr['politeCap']}) | "
+            f"429s: {fr['rateLimitedHosts']} | Dead: {fr['deadHosts']} | "
+            f"Seen: {fr['seenUrls']:,}"
         )
         print(line)
         await logger.log(line, source="monitor")
+
+
+def formatSnapshotSummary(snap: dict) -> str:
+    """Format a concise end-of-run summary from a ResourceMonitor snapshot."""
+    cpu = snap["cpu"]
+    mem = snap["memory"]
+    net = snap["network"]
+    loopInfo = snap["eventLoop"]
+    reqW = snap["workers"]["requester"]
+    parseW = snap["workers"]["parser"]
+    return (
+        f"Resources: CPU proc={cpu['processPct']:.1f}% (norm={cpu['processNormalizedPct']:.1f}%), "
+        f"sys={cpu['systemPct']:.1f}%, threads={len(cpu['threads'])} | "
+        f"RAM rss={mem['rssMb']:.1f}MB (proc={mem['processPct']:.1f}%, sys={mem['systemPct']:.1f}%) | "
+        f"Loop cpu={loopInfo['cpuPct']:.1f}%, lagMax={loopInfo['lagMaxMs']:.1f}ms | "
+        f"Net sockets={net['openConnections']}, recv={net['bytesRecv'] / (1024 * 1024):.1f}MB, "
+        f"sent={net['bytesSent'] / (1024 * 1024):.1f}MB | "
+        f"ReqW avgTask={reqW['avgTaskMs']:.0f}ms, ParseW avgTask={parseW['avgTaskMs']:.1f}ms cpu={parseW['cpuPct']:.1f}%"
+    )
 
 
 async def main() -> None:
@@ -145,8 +168,10 @@ async def main() -> None:
         if cleanUrl is not None:
             frontier.push(cleanUrl, random.randrange(frontQueueCount))
 
-    parserMonitor = Monitor(parserWorker)
-    requestMonitor = Monitor(requestWorker)
+    resourceMonitor = ResourceMonitor(
+        context=context,
+        workers={"requester": requestWorker, "parser": parserWorker},
+    )
 
     stats = {"parsed": 0, "compressed": 0, "links": 0}
     startTime = time.perf_counter()
@@ -154,6 +179,7 @@ async def main() -> None:
     reporterTask: asyncio.Task | None = None
     dispatchTask: asyncio.Task | None = None
     enqueueTask: asyncio.Task | None = None
+    finalSnap: dict | None = None
 
     try:
         await logger.log(
@@ -163,6 +189,7 @@ async def main() -> None:
             f"politeDelay={politenessDelay}, cooldown={politenessCooldown})",
             source="main",
         )
+        await resourceMonitor.start()
         await parserWorker.start(context)
         await requestWorker.start(context)
 
@@ -171,17 +198,7 @@ async def main() -> None:
         )
         dispatchTask = asyncio.create_task(dispatchUrls(frontier, requestWorker))
         reporterTask = asyncio.create_task(
-            reportProgress(
-                requestMonitor,
-                parserMonitor,
-                requestWorker,
-                parserWorker,
-                frontier,
-                context,
-                logger,
-                stats,
-                startTime,
-            )
+            reportProgress(resourceMonitor, logger, stats)
         )
 
         # Stop right when stats["parsed"] reaches targetDownloads.
@@ -224,6 +241,10 @@ async def main() -> None:
             enqueueTask.cancel()
             await asyncio.gather(enqueueTask, return_exceptions=True)
 
+        finalSnap = resourceMonitor.snapshot()
+        await resourceMonitor.stop()
+        summaryLine = formatSnapshotSummary(finalSnap)
+        await logger.log(summaryLine, source="monitor")
         await logger.log(
             f"Crawler stopping (parsed={stats['parsed']}, reqs={requestWorker.completed}, seen={len(frontier.seen)})",
             source="main",
@@ -249,6 +270,8 @@ async def main() -> None:
         f"Compressed: {stats['compressed'] / 1024:.1f} KB | "
         f"Links extracted: {stats['links']:,}"
     )
+    if finalSnap is not None:
+        print(formatSnapshotSummary(finalSnap))
 
 
 if __name__ == "__main__":

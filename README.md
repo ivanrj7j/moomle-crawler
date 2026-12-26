@@ -167,16 +167,18 @@ moomle-crawler/
 │   │   ├── hostUtils.py        # Base-domain grouping helper (groupHost)
 │   │   ├── mercatorFrontier.py # Priority front queues, per-host back queues & cooldown min-heap
 │   │   └── urlFrontier.py      # Hybrid frontier (windowed RR fast ring, polite Mercator, low-priority)
+│   ├── monitors/
+│   │   ├── resourceMonitor.py  # Process, OS-thread, RAM, loop, net, worker-slot & frontier snapshots
+│   │   └── workerMonitor.py    # Queue depth & completion rate monitor
 │   ├── parser/
 │   │   ├── compressor.py       # zstd HTML compressor
 │   │   ├── parser.py           # Combined DOM parse, compress, link extract
 │   │   ├── urlExtractor.py     # Anchor extraction via selectolax
 │   │   └── urlParser.py        # URL validation, joining & cached chunked regex blacklist loader
 │   ├── workers/
-│   │   ├── monitor.py          # Queue depth & completion rate monitor
-│   │   ├── parser.py           # ParserWorker (offloads via asyncio.to_thread)
+│   │   ├── parser.py           # ParserWorker (dedicated ThreadPoolExecutor + per-worker CPU timing)
 │   │   ├── requester.py        # RequesterWorker (shared Requester pool with 429/dead-host guards)
-│   │   └── worker.py           # Abstract Worker base class
+│   │   └── worker.py           # Abstract Worker base class with per-slot workerStats
 │   ├── config.py               # Central runtime constants
 │   ├── context.py              # Shared Context dataclass (429 timestamps & deadHosts)
 │   └── logger.py               # Buffered async Logger (writes to logs/)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
@@ -12,9 +13,12 @@ if TYPE_CHECKING:
 
 
 def _parse(content, url):
-    """Run synchronous HTML parsing, compression, and link extraction for a single page."""
+    """Run synchronous HTML parsing, compression, and link extraction, returning thread CPU time."""
+    cpuStart = time.thread_time()
     parser = Parser(content, url)
-    return parser.parse()
+    compressed, extracted = parser.parse()
+    cpuDelta = time.thread_time() - cpuStart
+    return compressed, extracted, cpuDelta
 
 
 class ParserWorker(Worker):
@@ -51,16 +55,21 @@ class ParserWorker(Worker):
         loop = asyncio.get_running_loop()
         while True:
             content, url = await self.inQueue.get()
+            startedAt = self._markBusy(workerID, url)
+            cpuDelta = 0.0
+            hadError = False
             try:
-                parsed = await loop.run_in_executor(
+                compressed, extracted, cpuDelta = await loop.run_in_executor(
                     self._executor, _parse, content, url
                 )
-                await self.outQueue.put(parsed)
+                await self.outQueue.put((compressed, extracted))
             except Exception as error:
+                hadError = True
                 await self._log(
                     f"Failed to parse {url}: {type(error).__name__}: {error}",
                     level="ERROR",
                     source="parser",
                 )
             finally:
+                self._markIdle(workerID, startedAt, error=hadError, cpuDelta=cpuDelta)
                 self._taskDone()
