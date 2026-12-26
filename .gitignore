@@ -61,7 +61,7 @@ compose.override.yaml
 docker-data/
 *.pid
 *.log
-logs/
+/logs/
 
 # =========================
 # Editors & OS

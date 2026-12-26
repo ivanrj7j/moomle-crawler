@@ -86,7 +86,7 @@ This starts:
 uv run main.py
 ```
 
-`main.py` loads `seed.txt`, spawns the `RequesterWorker` and `ParserWorker` pools, prints queue depth and completion rates every `reportInterval` seconds, stops once `targetPages` pages are parsed, and writes logs to `logs/moomle.log`.
+`main.py` loads `seed.txt`, filters URLs via `blacklist.txt`, schedules requests through `URLFrontier` (O(1) windowed round-robin fast queue + `MercatorFrontier` for `429` cooldowns + low-priority archive queue), spawns the `RequesterWorker` and `ParserWorker` pools, prints queue depth and completion rates every `reportInterval` seconds, stops once `targetDownloads` pages are parsed, and writes logs to `logs/moomle.log`.
 
 ---
 
@@ -98,6 +98,10 @@ uv run main.py
 | :--- | :--- | :--- |
 | `COMPRESSION_LEVEL` | `6` | `zstd` compression level used by `Compressor` |
 | `TIMEOUT` | `15` | Default HTTP request timeout (seconds) for `Requester` / `RequesterWorker` |
+| `POLITENESS_DELAY` | `0.8` | Minimum delay (seconds) between requests to a rate-limited host in `MercatorFrontier` |
+| `POLITENESS_COOLDOWN` | `60` | Seconds a host stays in `MercatorFrontier` after returning HTTP `429` |
+| `FAST_REQUEST_RATIO` | `4` | Fast-to-polite pop ratio (`4:1`) when both queues are ready |
+| `FAST_WINDOW` | `50` | Max distinct hosts rotating concurrently in the O(1) fast-queue active ring |
 | `LOG_DIR` | `"logs"` | Default directory for log files (auto-created, gitignored) |
 | `LOG_FLUSH_SIZE` | `1000` | Number of buffered log entries before auto-flushing to disk |
 | `DEFAULT_HEADERS` | `moomle/0.1.0 ...` | Default `User-Agent` header sent on requests |
@@ -106,10 +110,17 @@ uv run main.py
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| `targetPages` | `1000` | Stop once this many pages have been parsed |
-| `requesterConcurrency` | `20` | Number of concurrent fetch tasks |
-| `parserConcurrency` | `10` | Number of concurrent parse/compress tasks |
-| `maxQueuedUrls` | `200` | Max pending URLs buffered in `requestWorker.inQueue` |
+| `targetDownloads` | `10000` | Stop once this many pages have been parsed |
+| `runLabel` | `"fast-window-50"` | Label written to startup logs to identify crawl runs |
+| `requesterConcurrency` | `50` | Number of concurrent fetch tasks |
+| `parserConcurrency` | `50` | Number of concurrent parse/compress tasks |
+| `frontQueueCount` | `3` | Number of priority front queues in `MercatorFrontier` |
+| `backQueueCount` | `150` | Max concurrent host back queues in `MercatorFrontier` (`requesterConcurrency * 3`) |
+| `fastPerPolite` | `config.FAST_REQUEST_RATIO` | Fast-to-polite pop ratio passed to `URLFrontier` |
+| `fastWindow` | `config.FAST_WINDOW` | Active host ring size passed to `URLFrontier` |
+| `politenessDelay` | `config.POLITENESS_DELAY` | Per-host delay passed to `MercatorFrontier` |
+| `politenessCooldown` | `config.POLITENESS_COOLDOWN` | `429` cooldown passed to `URLFrontier` |
+| `maxQueuedUrls` | `5` | Bounded `requestWorker.inQueue` size for event-driven backpressure |
 | `reportInterval` | `2.0` | Seconds between progress log lines |
 | `seedFile` | `Path("seed.txt")` | Seed URL list (one URL per line) |
 
@@ -145,32 +156,38 @@ moomle-crawler/
 │   └── postgres/
 │       └── init.sql            # Initial documents & domain_stats schema
 ├── docs/
+│   ├── logs/                   # Dated engineering & benchmark logs
 │   └── Moomle_ Web Crawler and Search Engine (Project Proposal).pdf
 ├── src/
 │   ├── crawler/
-│   │   └── requester.py        # Shared aiohttp ClientSession wrapper
+│   │   └── requester.py        # Shared aiohttp ClientSession wrapper (429 & dead-host tracking)
 │   ├── exceptions/
 │   │   └── crawler.py          # RequestFailed, AlreadyStarted
+│   ├── frontier/
+│   │   ├── hostUtils.py        # Base-domain grouping helper (groupHost)
+│   │   ├── mercatorFrontier.py # Priority front queues, per-host back queues & cooldown min-heap
+│   │   └── urlFrontier.py      # Hybrid frontier (windowed RR fast ring, polite Mercator, low-priority)
 │   ├── parser/
 │   │   ├── compressor.py       # zstd HTML compressor
 │   │   ├── parser.py           # Combined DOM parse, compress, link extract
 │   │   ├── urlExtractor.py     # Anchor extraction via selectolax
-│   │   └── urlParser.py        # URL validation, joining & blocker rules
+│   │   └── urlParser.py        # URL validation, joining & cached chunked regex blacklist loader
 │   ├── workers/
 │   │   ├── monitor.py          # Queue depth & completion rate monitor
 │   │   ├── parser.py           # ParserWorker (offloads via asyncio.to_thread)
-│   │   ├── requester.py        # RequesterWorker (shared Requester pool)
+│   │   ├── requester.py        # RequesterWorker (shared Requester pool with 429/dead-host guards)
 │   │   └── worker.py           # Abstract Worker base class
 │   ├── config.py               # Central runtime constants
-│   ├── context.py              # Shared Context dataclass
+│   ├── context.py              # Shared Context dataclass (429 timestamps & deadHosts)
 │   └── logger.py               # Buffered async Logger (writes to logs/)
 ├── .env.example                # Template environment variables for Docker
 ├── .pre-commit-config.yaml     # Pre-commit hooks (uv + ruff + gitleaks)
 ├── .python-version             # Pinned Python 3.14
+├── blacklist.txt               # Regex rules for non-English/utility/social URL filtering
 ├── docker-compose.yml          # Kafka (KRaft) + kafka-init + PostgreSQL 17
 ├── main.py                     # Seed frontier crawl runner
 ├── pyproject.toml              # Project metadata, dependencies & ruff config
-├── seed.txt                    # 77 verified crawler-friendly seed URLs
+├── seed.txt                    # 70 verified everyday seed URLs
 └── uv.lock                     # Locked dependency graph
 ```
 

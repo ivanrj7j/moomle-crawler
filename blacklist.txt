@@ -26,4 +26,4 @@
 # Skip non-article Wikimedia utility/media pages and JS-heavy social shells.
 ^https?://(?:[a-z0-9-]+\.)?(?:wikipedia|wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity|wikidata)\.org/wiki/(?:Special|File):
 ^https?://(?:[a-z0-9-]+\.)?(?:wikipedia|wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity|wikidata)\.org/w/index\.php\?.*(?:action=|title=Special:)
-^https?://(?:[a-z0-9-]+\.)?(?:tiktok|twitter|x)\.com(?:/|$)
+^https?://(?:[a-z0-9-]+\.)?(?:tiktok|twitter|x|linkedin)\.com(?:/|$)
