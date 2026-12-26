@@ -40,12 +40,17 @@ class URLFrontier:
         politenessDelay: float = config.POLITENESS_DELAY,
         cooldown: float = config.POLITENESS_COOLDOWN,
         fastPerPolite: int = config.FAST_REQUEST_RATIO,
+        fastWindow: int | None = config.FAST_WINDOW,
     ):
-        """Initialize the fast FIFO queue, low-priority queue, Mercator frontier, and seen set."""
+        """Initialize the O(1) host-spread fast queue, low-priority queue, Mercator frontier, and seen set."""
         self._context = context
         self._cooldown = cooldown
         self._fastPerPolite = max(1, fastPerPolite)
-        self.fastQueue: deque[tuple[str, str, int]] = deque()
+        self._fastWindow = fastWindow
+        self._fastByHost: dict[str, deque[tuple[str, str, int]]] = {}
+        self._fastActive: deque[str] = deque()
+        self._fastWaiting: deque[str] = deque()
+        self.fastCount = 0
         self.lowPriorityQueue: deque[tuple[str, str, int]] = deque()
         self.politeFrontier = MercatorFrontier(
             f=f,
@@ -100,9 +105,34 @@ class URLFrontier:
         elif netloc in _LOW_PRIORITY_HOSTS or host in _LOW_PRIORITY_HOSTS:
             self.lowPriorityQueue.append((url, host, priority))
         else:
-            self.fastQueue.append((url, host, priority))
+            self._enqueueFast(url, host, priority)
 
         self._wakeup.set()
+
+    def _enqueueFast(self, url: str, host: str, priority: int) -> None:
+        """Append url to its host bucket in O(1) and schedule new hosts into the active ring."""
+        bucket = self._fastByHost.get(host)
+        if bucket is None:
+            bucket = deque()
+            self._fastByHost[host] = bucket
+            if self._fastWindow is None or len(self._fastActive) < self._fastWindow:
+                self._fastActive.append(host)
+            else:
+                self._fastWaiting.append(host)
+        bucket.append((url, host, priority))
+        self.fastCount += 1
+
+    def _refillFastActive(self) -> None:
+        """Pull waiting hosts into _fastActive up to _fastWindow in O(1) amortized time."""
+        if self._fastWindow is None:
+            return
+        while len(self._fastActive) < self._fastWindow and self._fastWaiting:
+            self._fastActive.append(self._fastWaiting.popleft())
+
+    @property
+    def fastHostCount(self) -> int:
+        """Return number of distinct hosts currently holding URLs in the fast queue."""
+        return len(self._fastByHost)
 
     def _politeReady(self, now: float) -> bool:
         """Return True if MercatorFrontier has at least one host past its cooldown."""
@@ -115,12 +145,12 @@ class URLFrontier:
         """Return total URLs waiting across fast, low-priority, and Mercator queues."""
         frontTotal = sum(len(q) for q in self.politeFrontier.front)
         backTotal = sum(len(q) for q in self.politeFrontier.back)
-        return len(self.fastQueue) + len(self.lowPriorityQueue) + frontTotal + backTotal
+        return self.fastCount + len(self.lowPriorityQueue) + frontTotal + backTotal
 
     def isEmpty(self) -> bool:
         """Return True when no queue holds any pending URLs."""
         return (
-            not self.fastQueue
+            self.fastCount == 0
             and not self.lowPriorityQueue
             and not self.politeFrontier.minHeap
         )
@@ -137,7 +167,7 @@ class URLFrontier:
         """
         while True:
             now = time.monotonic()
-            hasFast = bool(self.fastQueue)
+            hasFast = self.fastCount > 0
             politeReady = self._politeReady(now)
 
             if hasFast and politeReady:
@@ -180,20 +210,46 @@ class URLFrontier:
                 self._fastStreak = 0
                 return self.politeFrontier.popReadyNow(now), True
 
-            # Drain any consecutive demoted fast URLs without re-running the outer loop.
+            # Pop one URL from the next host in the active ring so consecutive hits avoid the same host.
             hasRateLimits = bool(self._context.rateLimitedHosts)
             hasDeadHosts = bool(self._context.deadHosts)
-            while self.fastQueue:
-                url, host, priority = self.fastQueue.popleft()
-                if hasDeadHosts and (
-                    urlparse(url).netloc.lower().split(":", 1)[0]
-                    in self._context.deadHosts
-                ):
+            while self._fastActive:
+                host = self._fastActive.popleft()
+                bucket = self._fastByHost.get(host)
+                if not bucket:
+                    self._fastByHost.pop(host, None)
+                    self._refillFastActive()
                     continue
+
                 if hasRateLimits and self.isRateLimited(host):
-                    self.politeFrontier.push(
-                        url, priority, host=host, dedup=False, notify=False
-                    )
+                    # Demote the whole host bucket once instead of checking URL-by-URL.
+                    self.fastCount -= len(bucket)
+                    self._fastByHost.pop(host, None)
+                    for url, bHost, priority in bucket:
+                        self.politeFrontier.push(
+                            url, priority, host=bHost, dedup=False, notify=False
+                        )
+                    self._refillFastActive()
                     continue
-                self._fastStreak += 1
-                return url, False
+
+                chosenUrl = None
+                while bucket:
+                    url, _, _ = bucket.popleft()
+                    self.fastCount -= 1
+                    if hasDeadHosts and (
+                        urlparse(url).netloc.lower().split(":", 1)[0]
+                        in self._context.deadHosts
+                    ):
+                        continue
+                    chosenUrl = url
+                    break
+
+                if bucket:
+                    self._fastActive.append(host)
+                else:
+                    self._fastByHost.pop(host, None)
+                    self._refillFastActive()
+
+                if chosenUrl is not None:
+                    self._fastStreak += 1
+                    return chosenUrl, False

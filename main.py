@@ -9,13 +9,14 @@ from src.frontier import URLFrontier
 from src.logger import Logger
 from src.workers import Monitor, ParserWorker, RequesterWorker
 
-targetDownloads = 1000
-runLabel = "dead-hosts-cache"
+targetDownloads = 10000
+runLabel = "fast-window-50"
 requesterConcurrency = 50
 parserConcurrency = 50
 frontQueueCount = 3
 backQueueCount = requesterConcurrency * 3
 fastPerPolite = config.FAST_REQUEST_RATIO
+fastWindow = config.FAST_WINDOW
 politenessDelay = config.POLITENESS_DELAY
 politenessCooldown = config.POLITENESS_COOLDOWN
 maxQueuedUrls = 5
@@ -54,11 +55,8 @@ async def dispatchUrls(
     frontier: URLFrontier,
     requestWorker: RequesterWorker,
 ) -> None:
-    """Pop ready URLs from URLFrontier and feed RequesterWorker with tight buffering."""
+    """Pop ready URLs from URLFrontier and feed RequesterWorker with event-driven backpressure."""
     while True:
-        if requestWorker.inQueue.qsize() >= maxQueuedUrls:
-            await asyncio.sleep(0.01)
-            continue
         url, fromPolite = await frontier.popWithSource()
         await requestWorker.putURL(url, fromPolite=fromPolite)
 
@@ -101,7 +99,7 @@ async def reportProgress(
         elapsed = time.perf_counter() - startTime
         reqRate = requestMonitor.completionRate()
         parseRate = parserMonitor.completionRate()
-        fastCount = len(frontier.fastQueue)
+        fastCount = frontier.fastCount
         politeFront = sum(len(q) for q in frontier.politeFrontier.front)
         politeBack = sum(len(q) for q in frontier.politeFrontier.back)
         politeTotal = politeFront + politeBack
@@ -112,7 +110,7 @@ async def reportProgress(
             f"[{elapsed:6.1f}s] "
             f"Parsed: {stats['parsed']}/{targetDownloads} (q={parserMonitor.queueSize()}, out={outQ}, {parseRate:5.1f}/s) | "
             f"Reqs: {requestWorker.completed} (q={requestMonitor.queueSize()}, {reqRate:5.1f}/s) | "
-            f"Fast: {fastCount:,} | Low: {len(frontier.lowPriorityQueue):,} | "
+            f"Fast: {fastCount:,} (h={frontier.fastHostCount:,}) | Low: {len(frontier.lowPriorityQueue):,} | "
             f"Polite: {politeTotal:,} (f={politeFront:,}, b={politeBack:,}, h={politeHosts}/{politeCap}) | "
             f"429s: {len(context.rateLimitedHosts)} | Dead: {len(context.deadHosts)} | "
             f"Seen: {len(frontier.seen):,}"
@@ -126,6 +124,8 @@ async def main() -> None:
     logger = Logger()
     parserWorker = ParserWorker(parserConcurrency)
     requestWorker = RequesterWorker(requesterConcurrency)
+    # Bounded queue gives instant event-driven backpressure with no polling sleep.
+    requestWorker.inQueue = asyncio.Queue(maxsize=maxQueuedUrls)
     context = Context(
         logger=logger,
         requestWorker=requestWorker,
@@ -138,6 +138,7 @@ async def main() -> None:
         politenessDelay=politenessDelay,
         cooldown=politenessCooldown,
         fastPerPolite=fastPerPolite,
+        fastWindow=fastWindow,
     )
     context.frontier = frontier
 
@@ -160,7 +161,7 @@ async def main() -> None:
         await logger.log(
             f"Crawler starting [{runLabel}] (target={targetDownloads}, seeds={frontier.size()}, "
             f"reqConc={requesterConcurrency}, parseConc={parserConcurrency}, "
-            f"maxQ={maxQueuedUrls}, ratio={fastPerPolite}:1, "
+            f"maxQ={maxQueuedUrls}, ratio={fastPerPolite}:1, fastWindow={fastWindow}, "
             f"politeDelay={politenessDelay}, cooldown={politenessCooldown})",
             source="main",
         )
