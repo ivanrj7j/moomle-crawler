@@ -27,3 +27,12 @@
 ^https?://(?:[a-z0-9-]+\.)?(?:wikipedia|wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity|wikidata)\.org/wiki/(?:Special|File):
 ^https?://(?:[a-z0-9-]+\.)?(?:wikipedia|wikinews|wikiquote|wikibooks|wiktionary|wikisource|wikivoyage|wikiversity|wikidata)\.org/w/index\.php\?.*(?:action=|title=Special:)
 ^https?://(?:[a-z0-9-]+\.)?(?:tiktok|twitter|x|linkedin)\.com(?:/|$)
+^https?://(?:[a-z0-9-]+\.)?t\.me(?:/|$)
+
+# Block high-404 redirectors, legacy store links, paywall portals, and Wikimedia tool servers.
+^https?://(?:www\.)?f24\.my(?:/|$)
+^https?://itunes\.apple\.com(?:/|$)
+^https?://subscribe\.smithsonianmag\.com(?:/|$)
+^https?://(?:www|go|legacy)\.si\.edu(?:/|$)
+^https?://si\.edu(?:/|$)
+^https?://(?:[a-z0-9-]+\.)?toolforge\.org(?:/|$)
