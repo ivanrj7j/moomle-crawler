@@ -15,6 +15,7 @@ class URLParser:
         self.specialBlockers, self._fastBlockers = self._loadBlockers(
             Path(blacklistPath)
         )
+        self._cachedBase: tuple[str, bool] | None = None
 
     def _loadBlockers(
         self, path: Path
@@ -76,9 +77,17 @@ class URLParser:
         """Return True if the URL is missing a scheme or netloc."""
         return not self._isAbsolute(url)
 
+    def _hasValidBase(self, url: str) -> bool:
+        """Cache base-URL validity for the active page URL to avoid repeated urlparse() calls."""
+        if self._cachedBase is not None and self._cachedBase[0] == url:
+            return self._cachedBase[1]
+        isValid = bool(self._getBaseURL(url))
+        self._cachedBase = (url, isValid)
+        return isValid
+
     def _combine(self, url: str, relURL: str) -> str:
         """Resolve `relURL` relative to `url`, preserving the current directory path."""
-        if not self._getBaseURL(url):
+        if not self._hasValidBase(url):
             raise ValueError(f"Could not extract a base URL from: {url!r}")
         return urljoin(url, relURL)
 
@@ -91,12 +100,10 @@ class URLParser:
         if not cleaned or cleaned.startswith("#"):
             return None
 
-        if self._isAbsolute(cleaned):
-            resolved = cleaned
-        elif self._isRelative(cleaned):
+        if cleaned.startswith("/") or not self._isAbsolute(cleaned):
             resolved = self._combine(currentURL, cleaned)
         else:
-            return None
+            resolved = cleaned
 
         if not resolved.lower().startswith(("http://", "https://")):
             return None

@@ -113,7 +113,7 @@ uv run main.py
 | `targetDownloads` | `10000` | Stop once this many pages have been parsed |
 | `runLabel` | `"fast-window-50"` | Label written to startup logs to identify crawl runs |
 | `requesterConcurrency` | `50` | Number of concurrent fetch tasks |
-| `parserConcurrency` | `50` | Number of concurrent parse/compress tasks |
+| `parserConcurrency` | `16` | Number of concurrent parse/compress tasks and dedicated parser threads |
 | `frontQueueCount` | `3` | Number of priority front queues in `MercatorFrontier` |
 | `backQueueCount` | `150` | Max concurrent host back queues in `MercatorFrontier` (`requesterConcurrency * 3`) |
 | `fastPerPolite` | `config.FAST_REQUEST_RATIO` | Fast-to-polite pop ratio passed to `URLFrontier` |

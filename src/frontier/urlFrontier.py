@@ -80,22 +80,28 @@ class URLFrontier:
         self.politeFrontier.push(url, priority, host=host, dedup=False)
         self._wakeup.set()
 
-    def _seenKey(self, url: str) -> str:
-        """Lowercase only scheme and host so duplicate domains deduplicate while paths stay exact."""
+    def _parseKeyAndNetloc(self, url: str) -> tuple[str, str]:
+        """Return (seenKey, rawHost) via string partitioning without calling urlparse()."""
         scheme, sep, rest = url.partition("://")
         if not sep:
-            return url
+            return url, ""
         authority, slash, path = rest.partition("/")
-        return f"{scheme.lower()}://{authority.lower()}{slash}{path}"
+        lowerAuthority = authority.lower()
+        seenKey = f"{scheme.lower()}://{lowerAuthority}{slash}{path}"
+        rawHost = lowerAuthority.split(":", 1)[0]
+        return seenKey, rawHost
+
+    def _seenKey(self, url: str) -> str:
+        """Lowercase only scheme and host so duplicate domains deduplicate while paths stay exact."""
+        return self._parseKeyAndNetloc(url)[0]
 
     def push(self, url: str, priority: int = 0) -> None:
         """Deduplicate url and route it to MercatorFrontier (if 429'd) or the fast queue."""
-        seenKey = self._seenKey(url)
+        seenKey, netloc = self._parseKeyAndNetloc(url)
         if seenKey in self.seen:
             return
 
         self.seen.add(seenKey)
-        netloc = urlparse(url).netloc.lower().split(":", 1)[0]
         if netloc in self._context.deadHosts:
             return
 

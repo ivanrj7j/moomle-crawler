@@ -12,7 +12,7 @@ from src.workers import Monitor, ParserWorker, RequesterWorker
 targetDownloads = 10000
 runLabel = "fast-window-50"
 requesterConcurrency = 50
-parserConcurrency = 50
+parserConcurrency = 16
 frontQueueCount = 3
 backQueueCount = requesterConcurrency * 3
 fastPerPolite = config.FAST_REQUEST_RATIO
@@ -75,9 +75,7 @@ async def enqueueDiscovered(
             stats["links"] += len(extracted)
 
             for discoveredUrl, _ in extracted:
-                cleanUrl = normalizeUrl(discoveredUrl)
-                if cleanUrl is not None:
-                    frontier.push(cleanUrl, random.randrange(frontQueueCount))
+                frontier.push(discoveredUrl, random.randrange(frontQueueCount))
         finally:
             parserWorker.outQueue.task_done()
 
