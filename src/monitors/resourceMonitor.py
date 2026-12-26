@@ -51,8 +51,12 @@ class ResourceMonitor:
         self._process.cpu_percent(interval=None)
         self._prevThreads: dict[int, tuple[float, float]] = self._sampleThreadTimes()
         netIo = psutil.net_io_counters()
-        self._prevNetSent = netIo.bytes_sent if netIo is not None else 0
-        self._prevNetRecv = netIo.bytes_recv if netIo is not None else 0
+        startSent = netIo.bytes_sent if netIo is not None else 0
+        startRecv = netIo.bytes_recv if netIo is not None else 0
+        self._startNetSent = startSent
+        self._startNetRecv = startRecv
+        self._prevNetSent = startSent
+        self._prevNetRecv = startRecv
         self._prevSlotState: dict[str, list[tuple[float, float, int, int]]] = {
             name: [
                 (s.busySec, s.cpuSec, s.completed, s.errors) for s in worker.workerStats
@@ -188,8 +192,8 @@ class ResourceMonitor:
         return {
             "openConnections": openConnections,
             "connectionsByStatus": statusCounts,
-            "bytesSent": bytesSent,
-            "bytesRecv": bytesRecv,
+            "bytesSent": max(0, bytesSent - self._startNetSent),
+            "bytesRecv": max(0, bytesRecv - self._startNetRecv),
             "sendRateKbps": round(sendRateKbps, 2),
             "recvRateKbps": round(recvRateKbps, 2),
         }
@@ -216,16 +220,18 @@ class ResourceMonitor:
 
         for idx, stat in enumerate(worker.workerStats):
             prevBusy, prevCpu, prevComp, prevErr = prevSlots[idx]
-            busyDelta = max(0.0, stat.busySec - prevBusy)
-            cpuDelta = max(0.0, stat.cpuSec - prevCpu)
-            finishedDelta = max(
-                0, (stat.completed - prevComp) + (stat.errors - prevErr)
-            )
-
             inFlightSec = (
                 max(0.0, now - stat.startedAt)
                 if stat.busy and stat.startedAt is not None
                 else 0.0
+            )
+            # Include in-flight elapsed time so long requests spread across ticks
+            # instead of dumping all busySec into the tick where they finish (>100%).
+            cumulativeBusy = stat.busySec + inFlightSec
+            busyDelta = min(interval, max(0.0, cumulativeBusy - prevBusy))
+            cpuDelta = max(0.0, stat.cpuSec - prevCpu)
+            finishedDelta = max(
+                0, (stat.completed - prevComp) + (stat.errors - prevErr)
             )
             if stat.busy:
                 busyCount += 1
@@ -259,7 +265,7 @@ class ResourceMonitor:
                 }
             )
             newPrevSlots.append(
-                (stat.busySec, stat.cpuSec, stat.completed, stat.errors)
+                (cumulativeBusy, stat.cpuSec, stat.completed, stat.errors)
             )
 
         self._prevSlotState[name] = newPrevSlots
