@@ -29,6 +29,7 @@ politenessDelay = config.POLITENESS_DELAY
 politenessCooldown = config.POLITENESS_COOLDOWN
 maxQueuedUrls = 5
 reportInterval = 2.0
+seedWaitTimeout = 4.0
 seedFile = Path("seed.txt")
 
 
@@ -190,10 +191,11 @@ async def main() -> None:
     )
     context.frontier = frontier
 
-    for rawUrl in loadSeeds(seedFile):
-        cleanUrl = normalizeUrl(rawUrl)
-        if cleanUrl is not None:
-            frontier.push(cleanUrl, random.randrange(frontQueueCount))
+    seedUrls = [
+        cleanUrl
+        for rawUrl in loadSeeds(seedFile)
+        if (cleanUrl := normalizeUrl(rawUrl)) is not None
+    ]
 
     resourceMonitor = ResourceMonitor(
         context=context,
@@ -211,7 +213,7 @@ async def main() -> None:
 
     try:
         await logger.log(
-            f"Crawler starting [{runLabel}] (target={targetDownloads}, seeds={frontier.size()}, "
+            f"Crawler starting [{runLabel}] (target={targetDownloads}, seedCandidates={len(seedUrls)}, "
             f"reqConc={requesterConcurrency}, parseConc={parserConcurrency}, "
             f"maxQ={maxQueuedUrls}, ratio={fastPerPolite}:1, fastWindow={fastWindow}, "
             f"politeDelay={politenessDelay}, cooldown={politenessCooldown})",
@@ -237,6 +239,34 @@ async def main() -> None:
                 kafkaConsumerWorker,
             )
         )
+
+        # Wait briefly for Kafka/Postgres jobs; fall back to uncrawled seeds only if none arrive.
+        seedDeadline = time.monotonic() + seedWaitTimeout
+        gotJobs = False
+        while time.monotonic() < seedDeadline:
+            if (
+                not frontier.isEmpty()
+                or not kafkaConsumerWorker.inQueue.empty()
+                or kafkaConsumerWorker.fetched > 0
+            ):
+                gotJobs = True
+                break
+            await asyncio.sleep(0.1)
+
+        if not gotJobs:
+            uncrawledSeeds = await postgresURLWorker.filterUncrawled(seedUrls)
+            for cleanUrl in uncrawledSeeds:
+                frontier.push(cleanUrl, random.randrange(frontQueueCount))
+            await logger.log(
+                f"No Kafka jobs received within {seedWaitTimeout:.1f}s; "
+                f"seeded {len(uncrawledSeeds)}/{len(seedUrls)} uncrawled URL(s)",
+                source="main",
+            )
+        else:
+            await logger.log(
+                "Received jobs from Kafka; skipping seed.txt",
+                source="main",
+            )
 
         # Stop right when stats["parsed"] reaches targetDownloads.
         idleTicks = 0

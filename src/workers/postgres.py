@@ -71,6 +71,29 @@ class PostgresURLWorker(Worker):
             )
         return {row["status"]: int(row["cnt"]) for row in rows}
 
+    async def filterUncrawled(self, urls: list[str]) -> list[str]:
+        """Return only URLs from urls that are not already marked status='crawled' in PostgreSQL."""
+        if not urls or self._pool is None:
+            return list(urls)
+        frontier = self._context.frontier if self._context is not None else None
+        pairs = [
+            (
+                u,
+                _hashKey(
+                    frontier.canonicalKey(u) if frontier is not None else u.strip()
+                ),
+            )
+            for u in urls
+        ]
+        hashes = [h for _, h in pairs]
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT url_hash FROM urls WHERE url_hash = ANY($1::bytea[]) AND status = 'crawled'",
+                hashes,
+            )
+        crawled = {bytes(row["url_hash"]) for row in rows}
+        return [u for u, h in pairs if h not in crawled]
+
     async def flushPending(self) -> None:
         """Drain queued rows and flush any buffered batch into PostgreSQL without closing the pool."""
         await self.inQueue.join()
