@@ -54,6 +54,8 @@ class URLFrontier:
         cooldown: float = config.POLITENESS_COOLDOWN,
         fastPerPolite: int = config.FAST_REQUEST_RATIO,
         fastWindow: int | None = config.FAST_WINDOW,
+        backoffFactor: float = config.BACKOFF_FACTOR,
+        maxBackoffDelay: float = config.MAX_BACKOFF_DELAY,
     ):
         """Initialize the O(1) host-spread fast queue, low-priority queue, Mercator frontier, and seen set."""
         self._context = context
@@ -70,6 +72,8 @@ class URLFrontier:
             b=b,
             fPriority=fPriority,
             politenessDelay=politenessDelay,
+            backoffFactor=backoffFactor,
+            maxBackoffDelay=maxBackoffDelay,
         )
         self.seen: set[str] = set()
         self._wakeup = asyncio.Event()
@@ -83,9 +87,19 @@ class URLFrontier:
 
         if time.monotonic() - last429 > self._cooldown:
             self._context.rateLimitedHosts.pop(host, None)
+            self.politeFrontier.recordSuccess(host)
             return False
 
         return True
+
+    def recordRateLimit(self, host: str, retryAfter: float | None = None) -> float:
+        """Mark host rate-limited and apply Mercator exponential backoff or Retry-After."""
+        self._context.rateLimitedHosts[host] = time.monotonic()
+        return self.politeFrontier.recordRateLimit(host, retryAfter=retryAfter)
+
+    def recordSuccess(self, host: str) -> None:
+        """Reset exponential backoff for host after a successful response."""
+        self.politeFrontier.recordSuccess(host)
 
     def requeuePolite(self, url: str, priority: int = 0) -> None:
         """Move an already-seen URL back into MercatorFrontier without re-checking seen."""
@@ -259,8 +273,12 @@ class URLFrontier:
                 continue
 
             if pickPolite:
+                url = self.politeFrontier.popReadyNow(now)
+                if url is None:
+                    # Backoff pushed this host's nextAllowed past now; pick next ready source.
+                    continue
                 self._fastStreak = 0
-                return self.politeFrontier.popReadyNow(now), True
+                return url, True
 
             # Pop one URL from the next host in the active ring so consecutive hits avoid the same host.
             hasRateLimits = bool(self._context.rateLimitedHosts)

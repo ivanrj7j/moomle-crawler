@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
@@ -13,6 +15,28 @@ from ..frontier.hostUtils import groupHost
 
 if TYPE_CHECKING:
     from ..context import Context
+
+
+def _parseRetryAfter(value: str | None) -> float | None:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date) into delay seconds."""
+    if not value:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        delay = float(stripped)
+        return delay if delay > 0 else None
+    except ValueError:
+        pass
+    try:
+        target = parsedate_to_datetime(stripped)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=UTC)
+        delay = (target - datetime.now(UTC)).total_seconds()
+        return delay if delay > 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 class Requester:
@@ -39,6 +63,14 @@ class Requester:
         try:
             async with self.client.get(url) as response:
                 if response.status >= 200 and response.status < 300:
+                    if (
+                        self._context is not None
+                        and self._context.rateLimitedHosts
+                        and self._context.frontier is not None
+                    ):
+                        host = groupHost(urlparse(url).netloc)
+                        if host in self._context.rateLimitedHosts:
+                            self._context.frontier.recordSuccess(host)
                     contentType = response.headers.get("Content-Type", "").lower()
                     if contentType and not any(
                         t in contentType for t in ("text/html", "application/xhtml+xml")
@@ -61,6 +93,20 @@ class Requester:
                     return text
                 if response.status == 429 and self._context is not None:
                     host = groupHost(urlparse(url).netloc)
+                    retryAfterHeader = response.headers.get("Retry-After")
+                    retryAfter = _parseRetryAfter(retryAfterHeader)
+                    if self._context.frontier is not None:
+                        delay = self._context.frontier.recordRateLimit(
+                            host, retryAfter=retryAfter
+                        )
+                        extra = (
+                            f" (backoff={delay:.1f}s, Retry-After={retryAfterHeader})"
+                            if retryAfter is not None
+                            else f" (backoff={delay:.1f}s)"
+                        )
+                        raise RequestFailed(
+                            f"The request to {url} failed with status of 429{extra}"
+                        )
                     self._context.rateLimitedHosts[host] = time.monotonic()
                 raise RequestFailed(
                     f"The request to {url} failed with status of {response.status}"

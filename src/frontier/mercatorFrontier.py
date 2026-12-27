@@ -18,16 +18,22 @@ class MercatorFrontier:
         b: int,
         fPriority: list[float] | None = None,
         politenessDelay: float = config.POLITENESS_DELAY,
+        backoffFactor: float = config.BACKOFF_FACTOR,
+        maxBackoffDelay: float = config.MAX_BACKOFF_DELAY,
     ):
-        """Initialize Mercator front queues, back queues, host maps, and cooldown min-heap."""
+        """Initialize Mercator front queues, back queues, host maps, backoff state, and cooldown min-heap."""
         self.f = f
         self.b = b
         self.politenessDelay = politenessDelay
+        self.backoffFactor = backoffFactor
+        self.maxBackoffDelay = maxBackoffDelay
         self.front: list[deque[tuple[str, str]]] = [deque() for _ in range(f)]
         self.back: list[deque[tuple[str, str]]] = [deque() for _ in range(b)]
         self.hostMap: dict[str, int] = {}
         self.backHost: list[str | None] = [None] * b
         self._nextAllowed: dict[str, float] = {}
+        self._hostDelays: dict[str, float] = {}
+        self._lastBackoffAt: dict[str, float] = {}
         self.idleBack: deque[int] = deque(range(b))
         self.minHeap: list[tuple[float, int]] = []
         self.seen: set[bytes] = set()
@@ -105,12 +111,51 @@ class MercatorFrontier:
                 self._wakeup.set()
                 return
 
-    def popReadyNow(self, now: float) -> str:
-        """Pop the ready head URL immediately (caller must ensure minHeap[0][0] <= now)."""
+    def recordRateLimit(self, host: str, retryAfter: float | None = None) -> float:
+        """Apply exponential backoff (or Retry-After) to host and return the scheduled delay."""
+        now = time.monotonic()
+        currentDelay = self._hostDelays.get(host, self.politenessDelay)
+        lastBackoff = self._lastBackoffAt.get(host)
+
+        if retryAfter is not None and retryAfter > 0:
+            delay = min(self.maxBackoffDelay, max(self.politenessDelay, retryAfter))
+            self._hostDelays[host] = max(currentDelay, delay)
+            self._lastBackoffAt[host] = now
+        elif lastBackoff is None or now >= lastBackoff + currentDelay * 0.5:
+            # Debounce simultaneous 429s from the same in-flight burst so one wave does not max out backoff.
+            delay = min(self.maxBackoffDelay, currentDelay * self.backoffFactor)
+            self._hostDelays[host] = delay
+            self._lastBackoffAt[host] = now
+        else:
+            delay = currentDelay
+
+        nextAllowed = now + delay
+        if nextAllowed > self._nextAllowed.get(host, 0.0):
+            self._nextAllowed[host] = nextAllowed
+        return delay
+
+    def recordSuccess(self, host: str) -> None:
+        """Reset exponential backoff state for host after a successful response."""
+        self._hostDelays.pop(host, None)
+        self._lastBackoffAt.pop(host, None)
+
+    def popReadyNow(self, now: float) -> str | None:
+        """Pop the ready head URL immediately, or reschedule it if backoff pushed nextAllowed forward."""
         _, backID = heapq.heappop(self.minHeap)
-        url, _ = self.back[backID].popleft()
         host = self.backHost[backID]
-        nextAllowed = now + self.politenessDelay
+        if host is not None:
+            scheduledAt = self._nextAllowed.get(host, 0.0)
+            if scheduledAt > now:
+                heapq.heappush(self.minHeap, (scheduledAt, backID))
+                return None
+
+        url, _ = self.back[backID].popleft()
+        delay = (
+            self._hostDelays.get(host, self.politenessDelay)
+            if host
+            else self.politenessDelay
+        )
+        nextAllowed = now + delay
         if host is not None:
             self._nextAllowed[host] = nextAllowed
 
@@ -142,4 +187,6 @@ class MercatorFrontier:
                     pass
                 continue
 
-            return self.popReadyNow(now)
+            url = self.popReadyNow(now)
+            if url is not None:
+                return url
