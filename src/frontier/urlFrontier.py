@@ -151,6 +151,10 @@ class URLFrontier:
 
         return seenKey, rawHost
 
+    def canonicalKey(self, url: str) -> str:
+        """Return the canonical deduplication key used in frontier.seen for url."""
+        return self._parseKeyAndNetloc(url)[0]
+
     def _seenKey(self, url: str) -> str:
         """Normalize scheme, www., default port, trailing slash, and tracking params while keeping paths exact."""
         return self._parseKeyAndNetloc(url)[0]

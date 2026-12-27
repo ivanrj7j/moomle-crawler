@@ -1,24 +1,61 @@
 import os
 
-COMPRESSION_LEVEL = 6
+# --- Crawler & Network ---
+# Total per-request timeout in seconds (connect + read + body).
 TIMEOUT = 15
-POLITENESS_DELAY = 0.8
-POLITENESS_COOLDOWN = 60
-BACKOFF_FACTOR = 2.0
-MAX_BACKOFF_DELAY = 60.0
-CIRCUIT_BREAKER_STREAK = 5
-CIRCUIT_BREAKER_MIN_REQUESTS = 10
-CIRCUIT_BREAKER_FAIL_RATIO = 0.8
-FAST_REQUEST_RATIO = 4
-FAST_WINDOW = 125
+# Maximum number of concurrent HTTP requests in RequesterWorker.
 REQUESTER_CONCURRENCY = 125
-PARSER_CONCURRENCY = 16
-LOG_DIR = "logs"
-LOG_FLUSH_SIZE = 1000
-KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9094")
-KAFKA_URLS_TOPIC = "urls-to-crawl"
-KAFKA_URL_BATCH_SIZE = 30_000
-KAFKA_URL_FLUSH_INTERVAL = 30.0
-DEFAULT_HEADERS = headers = {
+# Default HTTP headers sent with every crawl request.
+DEFAULT_HEADERS = {
     "User-Agent": "moomle/0.1.0 (educational search engine; https://github.com/ivanrj7j/moomle)"
 }
+
+# --- Parser & Compression ---
+# Number of worker threads in ParserWorker for HTML parsing, extraction, and compression.
+PARSER_CONCURRENCY = 16
+# Zstandard compression level used when storing parsed HTML bodies (higher = smaller, slower).
+COMPRESSION_LEVEL = 6
+
+# --- Frontier & Politeness ---
+# Number of fast-queue URLs dispatched per polite (429'd) URL when both queues are ready.
+FAST_REQUEST_RATIO = 4
+# Maximum number of distinct active hosts rotated through the fast-queue round-robin ring.
+FAST_WINDOW = 125
+# Base delay (seconds) between consecutive requests to a rate-limited host in MercatorFrontier.
+POLITENESS_DELAY = 0.8
+# Seconds a host remains in the polite queue after its most recent HTTP 429 response.
+POLITENESS_COOLDOWN = 60
+# Multiplier applied on consecutive debounced HTTP 429 responses.
+BACKOFF_FACTOR = 2.0
+# Upper cap (seconds) for exponential backoff and Retry-After delays.
+MAX_BACKOFF_DELAY = 60.0
+
+# --- Circuit Breaker ---
+# Consecutive hard failures (401/403/405/5xx/timeouts/SSL/network) before marking a host dead.
+CIRCUIT_BREAKER_STREAK = 5
+# Minimum total outcomes (ok + fail) before evaluating the failure-ratio breaker.
+CIRCUIT_BREAKER_MIN_REQUESTS = 10
+# Failure ratio (including soft 404/410/400) that trips the breaker once MIN_REQUESTS is met.
+CIRCUIT_BREAKER_FAIL_RATIO = 0.8
+
+# --- Apache Kafka ---
+# Comma-separated broker addresses (overridable via environment variable).
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9094")
+# Topic used to enqueue discovered URLs and consume crawl jobs.
+KAFKA_URLS_TOPIC = "urls-to-crawl"
+# Number of URLs buffered by KafkaURLWorker before flushing a batch to Kafka.
+KAFKA_URL_BATCH_SIZE = 30_000
+# Maximum seconds to wait after the first buffered URL before flushing a partial batch.
+KAFKA_URL_FLUSH_INTERVAL = 30.0
+# Consumer group ID used by KafkaURLConsumerWorker for partition assignment and offsets.
+KAFKA_CONSUMER_GROUP_ID = os.getenv("KAFKA_CONSUMER_GROUP_ID", "moomle-crawler")
+# Target number of jobs kept pre-fetched in RAM by KafkaURLConsumerWorker (and frontier high-water mark).
+KAFKA_JOB_BUFFER_SIZE = 30_000
+# Where a brand-new consumer group starts reading when no offset is committed yet ("earliest" | "latest").
+KAFKA_AUTO_OFFSET_RESET = "earliest"
+
+# --- Logging ---
+# Directory where buffered log files are written.
+LOG_DIR = "logs"
+# Number of buffered log entries accumulated before flushing to disk.
+LOG_FLUSH_SIZE = 1000

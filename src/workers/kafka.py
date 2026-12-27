@@ -34,6 +34,7 @@ class KafkaURLWorker(Worker):
         self._compressionType = compressionType
         self._producer: AIOKafkaProducer | None = None
         self._buffer: list[str] = []
+        self._publishedKeys: set[str] = set()
 
     async def start(self, context: Context | None = None):
         """Create and start the AIOKafkaProducer, then launch the batching worker task."""
@@ -57,7 +58,13 @@ class KafkaURLWorker(Worker):
                 self._producer = None
 
     async def postURL(self, url: str) -> None:
-        """Enqueue a discovered URL for batched publishing to Kafka."""
+        """Deduplicate against frontier.seen and publishedKeys, then enqueue url for Kafka."""
+        frontier = self._context.frontier if self._context is not None else None
+        if frontier is not None:
+            key = frontier.canonicalKey(url)
+            if key in frontier.seen or key in self._publishedKeys:
+                return
+            self._publishedKeys.add(key)
         await self.inQueue.put(url)
 
     async def _flush(self, reason: str) -> None:

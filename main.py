@@ -8,7 +8,12 @@ from src.context import Context
 from src.frontier import URLFrontier
 from src.logger import Logger
 from src.monitors import ResourceMonitor
-from src.workers import KafkaURLWorker, ParserWorker, RequesterWorker
+from src.workers import (
+    KafkaURLConsumerWorker,
+    KafkaURLWorker,
+    ParserWorker,
+    RequesterWorker,
+)
 
 targetDownloads = 10000
 runLabel = "c125-w125"
@@ -62,24 +67,17 @@ async def dispatchUrls(
         await requestWorker.putURL(url, fromPolite=fromPolite)
 
 
-async def enqueueDiscovered(
+async def collectParsedStats(
     parserWorker: ParserWorker,
-    frontier: URLFrontier,
     stats: dict[str, int],
-    kafkaURLWorker: KafkaURLWorker | None = None,
 ) -> None:
-    """Continuously drain parserWorker.outQueue, enqueue discovered URLs, and forward new URLs to Kafka."""
+    """Drain parserWorker.outQueue and accumulate aggregate parse statistics."""
     while True:
         compressed, extracted = await parserWorker.outQueue.get()
         try:
             stats["parsed"] += 1
             stats["compressed"] += len(compressed)
             stats["links"] += len(extracted)
-
-            for discoveredUrl, _ in extracted:
-                if frontier.push(discoveredUrl, random.randrange(frontQueueCount)):
-                    if kafkaURLWorker is not None:
-                        await kafkaURLWorker.postURL(discoveredUrl)
         finally:
             parserWorker.outQueue.task_done()
 
@@ -88,8 +86,10 @@ async def reportProgress(
     resourceMonitor: ResourceMonitor,
     logger: Logger,
     stats: dict[str, int],
+    kafkaURLWorker: KafkaURLWorker | None = None,
+    kafkaConsumerWorker: KafkaURLConsumerWorker | None = None,
 ) -> None:
-    """Print and log a compact progress line with resource, worker, and frontier stats."""
+    """Print and log a compact progress line with resource, worker, Kafka, and frontier stats."""
     while True:
         await asyncio.sleep(reportInterval)
         snap = resourceMonitor.snapshot()
@@ -105,6 +105,12 @@ async def reportProgress(
         oldestStr = (
             f" max={oldest['elapsedSec']:.1f}s {oldest['host']}" if oldest else ""
         )
+        kafkaStr = ""
+        if kafkaConsumerWorker is not None and kafkaURLWorker is not None:
+            kafkaStr = (
+                f"Kafka: in={kafkaConsumerWorker.inQueue.qsize():,} "
+                f"out={kafkaURLWorker.completed:,} | "
+            )
         line = (
             f"[{snap['elapsedSec']:6.1f}s] "
             f"Parsed: {stats['parsed']}/{targetDownloads} (q={parseW['inQueue']}, out={parseW['outQueue']}, {parseW['completedRate']:5.1f}/s) | "
@@ -115,6 +121,7 @@ async def reportProgress(
             f"RAM: {mem['rssMb']:.0f}MB | "
             f"Net: {net['openConnections']}s {net['recvRateKbps']:.0f}KB/s | "
             f"Loop: {loopInfo['lagMaxMs']:.1f}ms | "
+            f"{kafkaStr}"
             f"Fast: {fr['fastUrls']:,} (h={fr['fastHosts']:,}) | Low: {fr['lowUrls']:,} | "
             f"Polite: {fr['politeTotal']:,} (f={fr['politeFront']:,}, b={fr['politeBack']:,}, h={fr['politeHosts']}/{fr['politeCap']}) | "
             f"429s: {fr['rateLimitedHosts']} | Dead: {fr['deadHosts']} | "
@@ -149,6 +156,7 @@ async def main() -> None:
     parserWorker = ParserWorker(parserConcurrency)
     requestWorker = RequesterWorker(requesterConcurrency)
     kafkaURLWorker = KafkaURLWorker()
+    kafkaConsumerWorker = KafkaURLConsumerWorker()
     # Bounded queue gives instant event-driven backpressure with no polling sleep.
     requestWorker.inQueue = asyncio.Queue(maxsize=maxQueuedUrls)
     context = Context(
@@ -156,6 +164,7 @@ async def main() -> None:
         requestWorker=requestWorker,
         parserWorker=parserWorker,
         kafkaURLWorker=kafkaURLWorker,
+        kafkaConsumerWorker=kafkaConsumerWorker,
     )
     frontier = URLFrontier(
         context=context,
@@ -196,15 +205,16 @@ async def main() -> None:
         )
         await resourceMonitor.start()
         await kafkaURLWorker.start(context)
+        await kafkaConsumerWorker.start(context)
         await parserWorker.start(context)
         await requestWorker.start(context)
 
-        enqueueTask = asyncio.create_task(
-            enqueueDiscovered(parserWorker, frontier, stats, kafkaURLWorker)
-        )
+        enqueueTask = asyncio.create_task(collectParsedStats(parserWorker, stats))
         dispatchTask = asyncio.create_task(dispatchUrls(frontier, requestWorker))
         reporterTask = asyncio.create_task(
-            reportProgress(resourceMonitor, logger, stats)
+            reportProgress(
+                resourceMonitor, logger, stats, kafkaURLWorker, kafkaConsumerWorker
+            )
         )
 
         # Stop right when stats["parsed"] reaches targetDownloads.
@@ -213,6 +223,7 @@ async def main() -> None:
             await asyncio.sleep(0.05)
             isDry = (
                 frontier.isEmpty()
+                and kafkaConsumerWorker.inQueue.empty()
                 and requestWorker.inQueue.empty()
                 and parserWorker.inQueue.empty()
                 and parserWorker.outQueue.empty()
@@ -242,6 +253,7 @@ async def main() -> None:
         await requestWorker.stop()
         await parserWorker.stop()
 
+        await kafkaConsumerWorker.stop()
         if enqueueTask is not None:
             await parserWorker.outQueue.join()
             enqueueTask.cancel()

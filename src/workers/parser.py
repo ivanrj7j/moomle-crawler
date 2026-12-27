@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
@@ -62,6 +63,16 @@ class ParserWorker(Worker):
                 compressed, extracted, cpuDelta = await loop.run_in_executor(
                     self._executor, _parse, content, url
                 )
+                if self._context is not None:
+                    if self._context.kafkaURLWorker is not None:
+                        for discoveredUrl, _ in extracted:
+                            await self._context.kafkaURLWorker.postURL(discoveredUrl)
+                    elif self._context.frontier is not None:
+                        frontCount = self._context.frontier.politeFrontier.f
+                        for discoveredUrl, _ in extracted:
+                            self._context.frontier.push(
+                                discoveredUrl, random.randrange(frontCount)
+                            )
                 await self.outQueue.put((compressed, extracted))
             except Exception as error:
                 hadError = True
