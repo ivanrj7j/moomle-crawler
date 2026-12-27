@@ -153,14 +153,14 @@ class KafkaURLConsumerWorker(Worker):
                     self.fetched += 1
 
     async def _feedLoop(self) -> None:
-        """Feed buffered URLs into context.frontier whenever its pending size drops below frontierHighWater."""
+        """Feed buffered URLs into context.frontier based on fastCount so polite backlogs never block fast."""
         while True:
             frontier = self._context.frontier if self._context is not None else None
-            if frontier is None or frontier.size() >= self._frontierHighWater:
+            if frontier is None or frontier.fastCount >= self._frontierHighWater:
                 await asyncio.sleep(self._feedInterval)
                 continue
 
-            need = self._frontierHighWater - frontier.size()
+            need = self._frontierHighWater - frontier.fastCount
             frontCount = frontier.politeFrontier.f
             fedAny = False
             for _ in range(need):

@@ -47,6 +47,8 @@ POLITENESS_COOLDOWN = 60
 BACKOFF_FACTOR = 2.0
 # Upper cap (seconds) for exponential backoff and Retry-After delays.
 MAX_BACKOFF_DELAY = 60.0
+# Maximum queued URLs retained in MercatorFrontier per rate-limited host (prevents polite-queue bloat).
+MAX_POLITE_PER_HOST = 200
 
 # --- Circuit Breaker ---
 # Consecutive hard failures (401/403/405/5xx/timeouts/SSL/network) before marking a host dead.

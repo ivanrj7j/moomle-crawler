@@ -20,6 +20,7 @@ class MercatorFrontier:
         politenessDelay: float = config.POLITENESS_DELAY,
         backoffFactor: float = config.BACKOFF_FACTOR,
         maxBackoffDelay: float = config.MAX_BACKOFF_DELAY,
+        maxPerHost: int | None = config.MAX_POLITE_PER_HOST,
     ):
         """Initialize Mercator front queues, back queues, host maps, backoff state, and cooldown min-heap."""
         self.f = f
@@ -27,10 +28,12 @@ class MercatorFrontier:
         self.politenessDelay = politenessDelay
         self.backoffFactor = backoffFactor
         self.maxBackoffDelay = maxBackoffDelay
+        self._maxPerHost = maxPerHost
         self.front: list[deque[tuple[str, str]]] = [deque() for _ in range(f)]
         self.back: list[deque[tuple[str, str]]] = [deque() for _ in range(b)]
         self.hostMap: dict[str, int] = {}
         self.backHost: list[str | None] = [None] * b
+        self._hostQueueCounts: dict[str, int] = {}
         self._nextAllowed: dict[str, float] = {}
         self._hostDelays: dict[str, float] = {}
         self._lastBackoffAt: dict[str, float] = {}
@@ -59,6 +62,10 @@ class MercatorFrontier:
 
         self.fPriority = fPriority
 
+    def hostCount(self, host: str) -> int:
+        """Return the number of URLs currently queued in MercatorFrontier for host."""
+        return self._hostQueueCounts.get(host, 0)
+
     def push(
         self,
         url: str,
@@ -66,8 +73,12 @@ class MercatorFrontier:
         host: str | None = None,
         dedup: bool = True,
         notify: bool = True,
-    ):
-        """Queue url (and optional precomputed host) into front[priority]."""
+        enforceLimit: bool = True,
+    ) -> bool:
+        """Queue url (and optional precomputed host) into front[priority].
+
+        Returns False if deduplicated or skipped due to maxPerHost.
+        """
         if priority < 0 or priority >= self.f:
             raise IndexError(
                 f"Priority should be between 0(Highest) and {self.f - 1}(Lowest)"
@@ -75,17 +86,30 @@ class MercatorFrontier:
 
         if dedup:
             if url in self.seen:
-                return
-            self.seen.add(url)
+                return False
 
         resolvedHost = host if host is not None else groupHost(urlparse(url).netloc)
+        if (
+            enforceLimit
+            and self._maxPerHost is not None
+            and self._hostQueueCounts.get(resolvedHost, 0) >= self._maxPerHost
+        ):
+            return False
+
+        if dedup:
+            self.seen.add(url)
+
         self.front[priority].append((url, resolvedHost))
+        self._hostQueueCounts[resolvedHost] = (
+            self._hostQueueCounts.get(resolvedHost, 0) + 1
+        )
         # Only claim an idle back queue for a host that is not already mapped, so
         # already-active hosts keep their priority ordering in front queues.
         if self.idleBack and resolvedHost not in self.hostMap:
             self._refill(self.idleBack.popleft())
         if notify:
             self._wakeup.set()
+        return True
 
     def _refill(self, backID: int) -> None:
         """Move URLs from weighted front queues until backID claims an unmapped host."""
@@ -149,7 +173,12 @@ class MercatorFrontier:
                 heapq.heappush(self.minHeap, (scheduledAt, backID))
                 return None
 
-        url, _ = self.back[backID].popleft()
+        url, itemHost = self.back[backID].popleft()
+        remaining = self._hostQueueCounts.get(itemHost, 0) - 1
+        if remaining > 0:
+            self._hostQueueCounts[itemHost] = remaining
+        else:
+            self._hostQueueCounts.pop(itemHost, None)
         delay = (
             self._hostDelays.get(host, self.politenessDelay)
             if host

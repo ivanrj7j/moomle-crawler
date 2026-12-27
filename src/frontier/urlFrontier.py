@@ -56,6 +56,7 @@ class URLFrontier:
         fastWindow: int | None = config.FAST_WINDOW,
         backoffFactor: float = config.BACKOFF_FACTOR,
         maxBackoffDelay: float = config.MAX_BACKOFF_DELAY,
+        maxPolitePerHost: int | None = config.MAX_POLITE_PER_HOST,
     ):
         """Initialize the O(1) host-spread fast queue, low-priority queue, Mercator frontier, and seen set."""
         self._context = context
@@ -66,6 +67,7 @@ class URLFrontier:
         self._fastActive: deque[str] = deque()
         self._fastWaiting: deque[str] = deque()
         self.fastCount = 0
+        self.politeDropped = 0
         self.lowPriorityQueue: deque[tuple[str, str, int]] = deque()
         self.politeFrontier = MercatorFrontier(
             f=f,
@@ -74,6 +76,7 @@ class URLFrontier:
             politenessDelay=politenessDelay,
             backoffFactor=backoffFactor,
             maxBackoffDelay=maxBackoffDelay,
+            maxPerHost=maxPolitePerHost,
         )
         self.seen: set[str] = set()
         self._wakeup = asyncio.Event()
@@ -102,9 +105,11 @@ class URLFrontier:
         self.politeFrontier.recordSuccess(host)
 
     def requeuePolite(self, url: str, priority: int = 0) -> None:
-        """Move an already-seen URL back into MercatorFrontier without re-checking seen."""
+        """Move an already-seen URL back into MercatorFrontier without re-checking seen or cap."""
         host = groupHost(urlparse(url).netloc)
-        self.politeFrontier.push(url, priority, host=host, dedup=False)
+        self.politeFrontier.push(
+            url, priority, host=host, dedup=False, enforceLimit=False
+        )
         self._wakeup.set()
 
     def _parseKeyAndNetloc(self, url: str) -> tuple[str, str]:
@@ -174,7 +179,9 @@ class URLFrontier:
 
         host = groupHost(netloc)
         if self._context.rateLimitedHosts and self.isRateLimited(host):
-            self.politeFrontier.push(url, priority, host=host, dedup=False)
+            if not self.politeFrontier.push(url, priority, host=host, dedup=False):
+                self.politeDropped += 1
+                return False
         elif netloc in _LOW_PRIORITY_HOSTS or host in _LOW_PRIORITY_HOSTS:
             self.lowPriorityQueue.append((url, host, priority))
         else:
@@ -261,9 +268,10 @@ class URLFrontier:
                     ):
                         continue
                     if hasRateLimits and self.isRateLimited(host):
-                        self.politeFrontier.push(
+                        if not self.politeFrontier.push(
                             url, priority, host=host, dedup=False, notify=False
-                        )
+                        ):
+                            self.politeDropped += 1
                         continue
                     return url, False
                 continue
@@ -304,9 +312,10 @@ class URLFrontier:
                     self.fastCount -= len(bucket)
                     self._fastByHost.pop(host, None)
                     for url, bHost, priority in bucket:
-                        self.politeFrontier.push(
+                        if not self.politeFrontier.push(
                             url, priority, host=bHost, dedup=False, notify=False
-                        )
+                        ):
+                            self.politeDropped += 1
                     self._refillFastActive()
                     continue
 
