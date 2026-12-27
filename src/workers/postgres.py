@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 _INSERT_SQL = """
     INSERT INTO urls (url_hash, url, host, priority)
-    VALUES ($1, $2, $3, $4)
+    SELECT * FROM unnest($1::bytea[], $2::text[], $3::text[], $4::smallint[])
     ON CONFLICT (url_hash) DO NOTHING
 """
 
@@ -166,8 +166,9 @@ class PostgresURLWorker(Worker):
         count = len(batch)
         t0 = time.perf_counter()
         try:
+            hashes, urls, hosts, priorities = zip(*batch, strict=True)
             async with self._pool.acquire() as conn:
-                await conn.executemany(_INSERT_SQL, batch)
+                await conn.execute(_INSERT_SQL, hashes, urls, hosts, priorities)
         except Exception as error:
             self.workerStats[0].errors += count
             await self._log(

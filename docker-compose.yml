@@ -88,6 +88,22 @@ services:
     image: postgres:17-alpine
     container_name: postgres-moomle
     restart: unless-stopped
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=512MB"
+      - "-c"
+      - "effective_cache_size=2GB"
+      - "-c"
+      - "work_mem=32MB"
+      - "-c"
+      - "maintenance_work_mem=256MB"
+      - "-c"
+      - "max_wal_size=1536MB"
+      - "-c"
+      - "random_page_cost=1.1"
+      - "-c"
+      - "synchronous_commit=off"
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     environment:

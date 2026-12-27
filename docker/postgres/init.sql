@@ -16,9 +16,6 @@ CREATE INDEX IF NOT EXISTS idx_urls_pending_dispatch
     ON urls (priority, discovered_at)
     WHERE status = 'pending';
 
-CREATE INDEX IF NOT EXISTS idx_urls_host
-    ON urls (host);
-
 -- Claim-check metadata for compressed HTML blobs stored in SeaweedFS (S3).
 CREATE TABLE IF NOT EXISTS raw_pages (
     url_hash     BYTEA PRIMARY KEY,

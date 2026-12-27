@@ -194,7 +194,7 @@ class KafkaURLWorker(Worker):
             return 0
 
         limit = min(deficit, self._refillBatchSize)
-        candidateLimit = min(max(limit * self._claimWindowMultiplier, 10_000), 100_000)
+        candidateLimit = min(max(limit * self._claimWindowMultiplier, 10_000), 50_000)
         t0 = time.perf_counter()
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(_CLAIM_SQL, limit, candidateLimit)

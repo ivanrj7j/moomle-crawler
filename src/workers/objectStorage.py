@@ -18,7 +18,9 @@ if TYPE_CHECKING:
 
 _UPSERT_RAW_PAGE_SQL = """
     INSERT INTO raw_pages (url_hash, url, blob_key, size_bytes, status, fetched_at)
-    VALUES ($1, $2, $3, $4, 'stored', now())
+    SELECT u.url_hash, u.url, u.blob_key, u.size_bytes, 'stored', now()
+    FROM unnest($1::bytea[], $2::text[], $3::text[], $4::integer[])
+        AS u(url_hash, url, blob_key, size_bytes)
     ON CONFLICT (url_hash) DO UPDATE
         SET blob_key = EXCLUDED.blob_key,
             size_bytes = EXCLUDED.size_bytes,
@@ -208,8 +210,11 @@ class ObjectStorageWorker(Worker):
         count = len(batch)
         t0 = time.perf_counter()
         try:
+            # Deduplicate within the batch so ON CONFLICT DO UPDATE never hits the same key twice.
+            deduped = list({row[0]: row for row in batch}.values())
+            hashes, urls, blobKeys, sizes = zip(*deduped, strict=True)
             async with self._pool.acquire() as conn:
-                await conn.executemany(_UPSERT_RAW_PAGE_SQL, batch)
+                await conn.execute(_UPSERT_RAW_PAGE_SQL, hashes, urls, blobKeys, sizes)
         except Exception as error:
             await self._log(
                 f"Failed to save {count:,} raw_pages rows (reason={reason}): "
