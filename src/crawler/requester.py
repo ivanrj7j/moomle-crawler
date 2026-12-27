@@ -125,21 +125,26 @@ class Requester:
                     if contentType and not any(
                         t in contentType for t in ("text/html", "application/xhtml+xml")
                     ):
-                        if (
-                            self._context is not None
-                            and self._context.logger is not None
-                        ):
-                            await self._context.logger.log(
-                                f"Skipped non-HTML ({contentType}) for {url}",
-                                source="requester",
-                            )
+                        if self._context is not None:
+                            if self._context.logger is not None:
+                                await self._context.logger.log(
+                                    f"Skipped non-HTML ({contentType}) for {url}",
+                                    source="requester",
+                                )
+                            if self._context.postgresStatusWorker is not None:
+                                await self._context.postgresStatusWorker.markCrawled(
+                                    url
+                                )
                         return None
                     text = await response.text(errors="replace")
-                    if self._context is not None and self._context.logger is not None:
-                        await self._context.logger.log(
-                            f"Successfully scraped content from {url}",
-                            source="requester",
-                        )
+                    if self._context is not None:
+                        if self._context.logger is not None:
+                            await self._context.logger.log(
+                                f"Successfully scraped content from {url}",
+                                source="requester",
+                            )
+                        if self._context.postgresStatusWorker is not None:
+                            await self._context.postgresStatusWorker.markCrawled(url)
                     return text
                 if response.status == 429 and self._context is not None:
                     host = groupHost(urlparse(url).netloc)

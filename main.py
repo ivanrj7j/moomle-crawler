@@ -12,6 +12,7 @@ from src.workers import (
     KafkaURLConsumerWorker,
     KafkaURLWorker,
     ParserWorker,
+    PostgresStatusWorker,
     PostgresURLWorker,
     RequesterWorker,
 )
@@ -164,6 +165,7 @@ async def main() -> None:
     parserWorker = ParserWorker(parserConcurrency)
     requestWorker = RequesterWorker(requesterConcurrency)
     postgresURLWorker = PostgresURLWorker()
+    postgresStatusWorker = PostgresStatusWorker()
     kafkaURLWorker = KafkaURLWorker()
     kafkaConsumerWorker = KafkaURLConsumerWorker()
     # Bounded queue gives instant event-driven backpressure with no polling sleep.
@@ -173,6 +175,7 @@ async def main() -> None:
         requestWorker=requestWorker,
         parserWorker=parserWorker,
         postgresURLWorker=postgresURLWorker,
+        postgresStatusWorker=postgresStatusWorker,
         kafkaURLWorker=kafkaURLWorker,
         kafkaConsumerWorker=kafkaConsumerWorker,
     )
@@ -216,6 +219,7 @@ async def main() -> None:
         )
         await resourceMonitor.start()
         await postgresURLWorker.start(context)
+        await postgresStatusWorker.start(context)
         await kafkaURLWorker.start(context)
         await kafkaConsumerWorker.start(context)
         await parserWorker.start(context)
@@ -242,6 +246,7 @@ async def main() -> None:
                 frontier.isEmpty()
                 and kafkaConsumerWorker.inQueue.empty()
                 and postgresURLWorker.inQueue.empty()
+                and postgresStatusWorker.inQueue.empty()
                 and requestWorker.inQueue.empty()
                 and parserWorker.inQueue.empty()
                 and parserWorker.outQueue.empty()
@@ -285,6 +290,7 @@ async def main() -> None:
             kafkaLeft = kafkaURLWorker.lastActive
         await kafkaURLWorker.stop()
         await postgresURLWorker.flushPending()
+        await postgresStatusWorker.flushPending()
 
         dbCounts: dict[str, int] = {}
         try:
@@ -302,6 +308,7 @@ async def main() -> None:
             f"Postgres urls={dbTotal:,}" + (f" ({breakdown})" if breakdown else "")
         )
 
+        await postgresStatusWorker.stop()
         await postgresURLWorker.stop()
 
         finalSnap = resourceMonitor.snapshot()

@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from .workers.kafkaConsumer import KafkaURLConsumerWorker
     from .workers.parser import ParserWorker
     from .workers.postgres import PostgresURLWorker
+    from .workers.postgresStatus import PostgresStatusWorker
     from .workers.requester import RequesterWorker
 
 
@@ -22,6 +23,7 @@ class Context:
     requestWorker: RequesterWorker | None = None
     parserWorker: ParserWorker | None = None
     postgresURLWorker: PostgresURLWorker | None = None
+    postgresStatusWorker: PostgresStatusWorker | None = None
     kafkaURLWorker: KafkaURLWorker | None = None
     kafkaConsumerWorker: KafkaURLConsumerWorker | None = None
     frontier: URLFrontier | None = None

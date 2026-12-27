@@ -66,6 +66,8 @@ DATABASE_URL = os.getenv(
 POSTGRES_URL_BATCH_SIZE = 10_000
 # Maximum seconds to wait after the first buffered URL before flushing a partial batch to Postgres.
 POSTGRES_URL_FLUSH_INTERVAL = 10.0
+# Number of crawled URLs buffered before batch-updating status='crawled' in Postgres.
+POSTGRES_MARK_CRAWLED_BATCH_SIZE = 1000
 
 # --- Apache Kafka ---
 # Comma-separated broker addresses (overridable via environment variable).
