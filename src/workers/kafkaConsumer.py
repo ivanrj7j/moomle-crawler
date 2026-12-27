@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import random
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,7 @@ class KafkaURLConsumerWorker(Worker):
         maxPollRecords: int = 1000,
         feedInterval: float = 0.05,
         frontierHighWater: int | None = None,
+        startTimeout: float = 20.0,
     ):
         """Initialize the Kafka job consumer with a constant target buffer and auto-committed offsets."""
         super().__init__(concurrency=1)
@@ -39,6 +41,7 @@ class KafkaURLConsumerWorker(Worker):
         self._pollTimeoutMs = pollTimeoutMs
         self._maxPollRecords = maxPollRecords
         self._feedInterval = feedInterval
+        self._startTimeout = startTimeout
         self._frontierHighWater = (
             frontierHighWater if frontierHighWater is not None else bufferSize
         )
@@ -49,15 +52,29 @@ class KafkaURLConsumerWorker(Worker):
 
     async def start(self, context: Context | None = None):
         """Start the AIOKafkaConsumer (auto-commit enabled), fetch loop, and frontier feeder loop."""
+        self._context = context
         if self._consumer is None:
-            self._consumer = AIOKafkaConsumer(
+            consumer = AIOKafkaConsumer(
                 self._topic,
                 bootstrap_servers=self._bootstrapServers,
                 group_id=self._groupId,
                 auto_offset_reset=self._autoOffsetReset,
                 enable_auto_commit=True,
             )
-            await self._consumer.start()
+            try:
+                await asyncio.wait_for(consumer.start(), timeout=self._startTimeout)
+            except TimeoutError as error:
+                with contextlib.suppress(Exception):
+                    await consumer.stop()
+                raise TimeoutError(
+                    f"Kafka consumer timed out after {self._startTimeout:.0f}s joining "
+                    f"group '{self._groupId}' on '{self._topic}' ({self._bootstrapServers})"
+                ) from error
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await consumer.stop()
+                raise
+            self._consumer = consumer
         await super().start(context)
         self._feedTask = asyncio.create_task(self._feedLoop())
         await self._log(

@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import random
 import time
@@ -8,6 +9,7 @@ from src.context import Context
 from src.frontier import URLFrontier
 from src.logger import Logger
 from src.monitors import ResourceMonitor
+from src.tui import MoomleTUI
 from src.workers import (
     KafkaURLConsumerWorker,
     KafkaURLWorker,
@@ -87,19 +89,86 @@ async def collectParsedStats(
             parserWorker.outQueue.task_done()
 
 
+def buildProgressPayload(
+    snap: dict,
+    stats: dict[str, int],
+    postgresURLWorker: PostgresURLWorker | None,
+    postgresStatusWorker: PostgresStatusWorker | None,
+    objectStorageWorker: ObjectStorageWorker | None,
+    rawPageRefillerWorker: RawPageRefillerWorker | None,
+    kafkaURLWorker: KafkaURLWorker | None,
+    kafkaConsumerWorker: KafkaURLConsumerWorker | None,
+) -> dict:
+    """Bundle snapshot and pipeline worker counters for console and TUI reporting."""
+    return {
+        "snap": snap,
+        "stats": dict(stats),
+        "pgSaved": postgresURLWorker.completed if postgresURLWorker is not None else 0,
+        "pgQueue": (
+            postgresURLWorker.inQueue.qsize() if postgresURLWorker is not None else 0
+        ),
+        "pgCrawled": (
+            postgresStatusWorker.completed if postgresStatusWorker is not None else 0
+        ),
+        "pgStatusQueue": (
+            postgresStatusWorker.inQueue.qsize()
+            if postgresStatusWorker is not None
+            else 0
+        ),
+        "s3Uploaded": (
+            objectStorageWorker.completed if objectStorageWorker is not None else 0
+        ),
+        "s3Queue": (
+            objectStorageWorker.inQueue.qsize()
+            if objectStorageWorker is not None
+            else 0
+        ),
+        "s3BytesMb": (
+            objectStorageWorker.bytesUploaded / (1024 * 1024)
+            if objectStorageWorker is not None
+            else 0.0
+        ),
+        "rawActive": (
+            rawPageRefillerWorker.lastActive if rawPageRefillerWorker is not None else 0
+        ),
+        "rawOut": (
+            rawPageRefillerWorker.completed if rawPageRefillerWorker is not None else 0
+        ),
+        "kafkaIn": (
+            kafkaConsumerWorker.inQueue.qsize()
+            if kafkaConsumerWorker is not None
+            else 0
+        ),
+        "kafkaActive": kafkaURLWorker.lastActive if kafkaURLWorker is not None else 0,
+        "kafkaOut": kafkaURLWorker.completed if kafkaURLWorker is not None else 0,
+    }
+
+
 async def reportProgress(
     resourceMonitor: ResourceMonitor,
     logger: Logger,
     stats: dict[str, int],
     postgresURLWorker: PostgresURLWorker | None = None,
+    postgresStatusWorker: PostgresStatusWorker | None = None,
     objectStorageWorker: ObjectStorageWorker | None = None,
     rawPageRefillerWorker: RawPageRefillerWorker | None = None,
     kafkaURLWorker: KafkaURLWorker | None = None,
     kafkaConsumerWorker: KafkaURLConsumerWorker | None = None,
+    tuiApp: MoomleTUI | None = None,
 ) -> None:
-    """Print and log a compact progress line with resource, worker, Postgres, S3, Kafka, and frontier stats."""
+    """Print/log a compact progress line and optionally push the payload to MoomleTUI."""
+    # Keep log writes at reportInterval (2.0s), but refresh TUI more frequently.
+    tuiInterval = 0.5 if tuiApp is not None else reportInterval
+    lastLogAt = time.monotonic() - reportInterval
+    firstTick = True
     while True:
-        await asyncio.sleep(reportInterval)
+        if not firstTick:
+            await asyncio.sleep(tuiInterval)
+        firstTick = False
+        now = time.monotonic()
+        shouldLog = (now - lastLogAt) >= reportInterval
+        if shouldLog:
+            lastLogAt = now
         snap = resourceMonitor.snapshot()
         cpu = snap["cpu"]
         mem = snap["memory"]
@@ -148,8 +217,30 @@ async def reportProgress(
             f"429s: {fr['rateLimitedHosts']} | Dead: {fr['deadHosts']} | "
             f"Seen: {fr['seenUrls']:,}"
         )
-        print(line)
-        await logger.log(line, source="monitor")
+        if tuiApp is not None:
+            payload = buildProgressPayload(
+                snap,
+                stats,
+                postgresURLWorker,
+                postgresStatusWorker,
+                objectStorageWorker,
+                rawPageRefillerWorker,
+                kafkaURLWorker,
+                kafkaConsumerWorker,
+            )
+            tuiApp.updateMetrics(payload)
+            if shouldLog:
+                tuiApp.addEvent(
+                    f"[#8c7d76][{snap['elapsedSec']:6.1f}s][/] "
+                    f"parsed=[#ffd000]{stats['parsed']:,}[/] ({parseW['completedRate']:4.1f}/s) | "
+                    f"reqs=[#ff2800]{reqW['completed']:,}[/] ({reqW['completedRate']:4.1f}/s) | "
+                    f"lag={loopInfo['lagMaxMs']:.1f}ms | "
+                    f"429={fr['rateLimitedHosts']} dead={fr['deadHosts']}"
+                )
+        else:
+            print(line)
+        if shouldLog:
+            await logger.log(line, source="monitor")
 
 
 def formatSnapshotSummary(snap: dict) -> str:
@@ -171,8 +262,8 @@ def formatSnapshotSummary(snap: dict) -> str:
     )
 
 
-async def main() -> None:
-    """Crawl from seed URLs using URLFrontier and stop at targetDownloads."""
+async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
+    """Run the full crawler pipeline, optionally pushing live snapshots to MoomleTUI."""
     logger = Logger()
     parserWorker = ParserWorker(parserConcurrency)
     requestWorker = RequesterWorker(requesterConcurrency)
@@ -234,15 +325,31 @@ async def main() -> None:
             f"politeDelay={politenessDelay}, cooldown={politenessCooldown})",
             source="main",
         )
+        if tuiApp is not None:
+            tuiApp.setStatus("STARTING", "draining")
+            tuiApp.addEvent(
+                "[#ffd000]BOOT[/] Connecting to PostgreSQL, SeaweedFS, and Kafka..."
+            )
         await resourceMonitor.start()
         await postgresURLWorker.start(context)
+        if tuiApp is not None:
+            tuiApp.addEvent("[#ffd000]READY[/] PostgreSQL connected")
         await postgresStatusWorker.start(context)
         await objectStorageWorker.start(context)
         await rawPageRefillerWorker.start(context)
+        if tuiApp is not None:
+            tuiApp.addEvent("[#ffd000]READY[/] SeaweedFS + raw-pages refiller ready")
         await kafkaURLWorker.start(context)
+        if tuiApp is not None:
+            tuiApp.addEvent("[#ffd000]READY[/] Kafka URL refiller ready")
         await kafkaConsumerWorker.start(context)
+        if tuiApp is not None:
+            tuiApp.addEvent("[#ffd000]READY[/] Kafka URL consumer ready")
         await parserWorker.start(context)
         await requestWorker.start(context)
+        if tuiApp is not None:
+            tuiApp.setStatus("LIVE", "live")
+            tuiApp.addEvent("[#ff2800]LIVE[/] All workers started")
 
         enqueueTask = asyncio.create_task(collectParsedStats(parserWorker, stats))
         dispatchTask = asyncio.create_task(dispatchUrls(frontier, requestWorker))
@@ -251,11 +358,13 @@ async def main() -> None:
                 resourceMonitor,
                 logger,
                 stats,
-                postgresURLWorker,
-                objectStorageWorker,
-                rawPageRefillerWorker,
-                kafkaURLWorker,
-                kafkaConsumerWorker,
+                postgresURLWorker=postgresURLWorker,
+                postgresStatusWorker=postgresStatusWorker,
+                objectStorageWorker=objectStorageWorker,
+                rawPageRefillerWorker=rawPageRefillerWorker,
+                kafkaURLWorker=kafkaURLWorker,
+                kafkaConsumerWorker=kafkaConsumerWorker,
+                tuiApp=tuiApp,
             )
         )
 
@@ -276,16 +385,22 @@ async def main() -> None:
             uncrawledSeeds = await postgresURLWorker.filterUncrawled(seedUrls)
             for cleanUrl in uncrawledSeeds:
                 frontier.push(cleanUrl, random.randrange(frontQueueCount))
-            await logger.log(
+            seedMsg = (
                 f"No Kafka jobs received within {seedWaitTimeout:.1f}s; "
-                f"seeded {len(uncrawledSeeds)}/{len(seedUrls)} uncrawled URL(s)",
-                source="main",
+                f"seeded {len(uncrawledSeeds)}/{len(seedUrls)} uncrawled URL(s)"
             )
+            await logger.log(seedMsg, source="main")
+            if tuiApp is not None:
+                tuiApp.addEvent(f"[#ffd000]SEED[/] {seedMsg}")
         else:
             await logger.log(
                 "Received jobs from Kafka; skipping seed.txt",
                 source="main",
             )
+            if tuiApp is not None:
+                tuiApp.addEvent(
+                    "[#ffd000]KAFKA[/] Received jobs from Kafka; skipping seed.txt"
+                )
 
         # Stop right when stats["parsed"] reaches targetDownloads.
         idleTicks = 0
@@ -319,10 +434,15 @@ async def main() -> None:
             return_exceptions=True,
         )
 
-        print(
+        drainMsg = (
             f"Target reached ({stats['parsed']}/{targetDownloads} parsed), "
             "waiting for in-flight tasks..."
         )
+        if tuiApp is not None:
+            tuiApp.setStatus("DRAINING", "draining")
+            tuiApp.addEvent(f"[#ffd000]DRAIN[/] {drainMsg}")
+        else:
+            print(drainMsg)
         discardPending(requestWorker.inQueue)
         await requestWorker.stop()
         await parserWorker.stop()
@@ -394,23 +514,67 @@ async def main() -> None:
     )
     parseSpeed = stats["parsed"] / totalElapsed if totalElapsed > 0 else 0.0
 
-    print(
+    parsedLine = (
         f"Parsed:   {stats['parsed']}/{targetDownloads} in {downloadElapsed:.2f}s "
         f"({stats['parsed'] / downloadElapsed if downloadElapsed > 0 else 0.0:.2f} pages/sec) | "
         f"Downloads: {requestWorker.completed} ({downloadSpeed:.2f} req/sec)"
     )
-    print(
+    pipelineLine = (
         f"Pipeline: {requestWorker.completed} reqs | {stats['parsed']} total parsed in {totalElapsed:.2f}s "
         f"({parseSpeed:.2f} pages/sec) | "
         f"Unique URLs seen: {len(frontier.seen):,} | "
         f"Compressed: {stats['compressed'] / 1024:.1f} KB | "
         f"Links extracted: {stats['links']:,}"
     )
-    if finalSnap is not None:
-        print(formatSnapshotSummary(finalSnap))
-    if storageSummary is not None:
-        print(storageSummary)
+    if tuiApp is not None:
+        if finalSnap is not None:
+            tuiApp.updateMetrics(
+                buildProgressPayload(
+                    finalSnap,
+                    stats,
+                    postgresURLWorker,
+                    postgresStatusWorker,
+                    objectStorageWorker,
+                    rawPageRefillerWorker,
+                    kafkaURLWorker,
+                    kafkaConsumerWorker,
+                )
+            )
+        tuiApp.setStatus("COMPLETE", "complete")
+        tuiApp.addEvent(f"[#ffd000]DONE[/] {parsedLine}")
+        tuiApp.addEvent(f"[#ff2800]PIPE[/] {pipelineLine}")
+        if finalSnap is not None:
+            tuiApp.addEvent(f"[#a89f9a]SYS [/] {formatSnapshotSummary(finalSnap)}")
+        if storageSummary is not None:
+            tuiApp.addEvent(f"[#ffd000]STOR[/] {storageSummary}")
+    else:
+        print(parsedLine)
+        print(pipelineLine)
+        if finalSnap is not None:
+            print(formatSnapshotSummary(finalSnap))
+        if storageSummary is not None:
+            print(storageSummary)
+
+
+async def main(tui: bool = True) -> None:
+    """Run the crawler inside MoomleTUI (default) or plain console mode when tui=False."""
+    if tui:
+        app = MoomleTUI(
+            runLabel=runLabel,
+            target=targetDownloads,
+            crawlRunner=runCrawl,
+        )
+        await app.run_async()
+    else:
+        await runCrawl()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    cli = argparse.ArgumentParser(description="Moomle web crawler")
+    cli.add_argument(
+        "--no-tui",
+        action="store_true",
+        help="Disable the interactive terminal console and use plain stdout",
+    )
+    args = cli.parse_args()
+    asyncio.run(main(tui=not args.no_tui))

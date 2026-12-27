@@ -75,6 +75,7 @@ class KafkaURLWorker(Worker):
 
     async def start(self, context: Context | None = None):
         """Connect Kafka producer/metadata clients and attach (or open) the PostgreSQL pool."""
+        self._context = context
         if (
             context is not None
             and context.postgresURLWorker is not None
