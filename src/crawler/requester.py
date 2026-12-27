@@ -17,6 +17,14 @@ if TYPE_CHECKING:
     from ..context import Context
 
 
+_HARD_FAIL_STATUSES = frozenset({401, 403, 405})
+
+
+def _rawHost(url: str) -> str:
+    """Return lowercased hostname without port from url."""
+    return urlparse(url).netloc.lower().split(":", 1)[0]
+
+
 def _parseRetryAfter(value: str | None) -> float | None:
     """Parse an HTTP Retry-After header (seconds or HTTP-date) into delay seconds."""
     if not value:
@@ -40,6 +48,47 @@ def _parseRetryAfter(value: str | None) -> float | None:
 
 
 class Requester:
+    def _recordOutcome(
+        self, url: str, ok: bool, hardFailure: bool = False
+    ) -> str | None:
+        """Update per-host outcome counters and return a log message if the breaker trips."""
+        if self._context is None:
+            return None
+        rawHost = _rawHost(url)
+        if not rawHost or rawHost in self._context.deadHosts:
+            return None
+
+        okCount, failCount, streak = self._context.hostOutcomes.get(rawHost, (0, 0, 0))
+
+        if ok:
+            self._context.hostOutcomes[rawHost] = (okCount + 1, failCount, 0)
+            return None
+
+        failCount += 1
+        if hardFailure:
+            streak += 1
+
+        total = okCount + failCount
+        trippedReason = None
+        if streak >= config.CIRCUIT_BREAKER_STREAK:
+            trippedReason = f"streak={streak}"
+        elif (
+            total >= config.CIRCUIT_BREAKER_MIN_REQUESTS
+            and failCount / total >= config.CIRCUIT_BREAKER_FAIL_RATIO
+        ):
+            trippedReason = f"failRate={failCount}/{total}"
+
+        if trippedReason is not None:
+            self._context.deadHosts.add(rawHost)
+            self._context.hostOutcomes.pop(rawHost, None)
+            return (
+                f"Circuit breaker opened for {rawHost} "
+                f"({trippedReason}, ok={okCount}, fail={failCount})"
+            )
+
+        self._context.hostOutcomes[rawHost] = (okCount, failCount, streak)
+        return None
+
     def __init__(
         self,
         timeout: float = config.TIMEOUT,
@@ -63,6 +112,7 @@ class Requester:
         try:
             async with self.client.get(url) as response:
                 if response.status >= 200 and response.status < 300:
+                    self._recordOutcome(url, ok=True)
                     if (
                         self._context is not None
                         and self._context.rateLimitedHosts
@@ -108,6 +158,19 @@ class Requester:
                             f"The request to {url} failed with status of 429{extra}"
                         )
                     self._context.rateLimitedHosts[host] = time.monotonic()
+                elif response.status != 429:
+                    isHard = (
+                        response.status in _HARD_FAIL_STATUSES or response.status >= 500
+                    )
+                    breakerMsg = self._recordOutcome(url, ok=False, hardFailure=isHard)
+                    if (
+                        breakerMsg is not None
+                        and self._context is not None
+                        and self._context.logger is not None
+                    ):
+                        await self._context.logger.log(
+                            breakerMsg, level="WARNING", source="requester"
+                        )
                 raise RequestFailed(
                     f"The request to {url} failed with status of {response.status}"
                 )
@@ -115,9 +178,10 @@ class Requester:
             raise
         except ClientConnectorDNSError as error:
             if self._context is not None:
-                rawHost = urlparse(url).netloc.lower().split(":", 1)[0]
+                rawHost = _rawHost(url)
                 if rawHost:
                     self._context.deadHosts.add(rawHost)
+                    self._context.hostOutcomes.pop(rawHost, None)
             if self._context is not None and self._context.logger is not None:
                 await self._context.logger.log(
                     f"Request error for {url}: {type(error).__name__}: {error}",
@@ -125,12 +189,17 @@ class Requester:
                     source="requester",
                 )
         except Exception as error:
+            breakerMsg = self._recordOutcome(url, ok=False, hardFailure=True)
             if self._context is not None and self._context.logger is not None:
                 await self._context.logger.log(
                     f"Request error for {url}: {type(error).__name__}: {error}",
                     level="ERROR",
                     source="requester",
                 )
+                if breakerMsg is not None:
+                    await self._context.logger.log(
+                        breakerMsg, level="WARNING", source="requester"
+                    )
 
         return content
 
