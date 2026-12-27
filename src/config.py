@@ -1,4 +1,22 @@
 import os
+from pathlib import Path
+
+_DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+
+
+def _loadDotEnv(path: Path = _DEFAULT_ENV_PATH) -> None:
+    """Populate os.environ from a local .env file for keys not already set."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip())
+
+
+_loadDotEnv()
 
 # --- Crawler & Network ---
 # Total per-request timeout in seconds (connect + read + body).
@@ -38,16 +56,29 @@ CIRCUIT_BREAKER_MIN_REQUESTS = 10
 # Failure ratio (including soft 404/410/400) that trips the breaker once MIN_REQUESTS is met.
 CIRCUIT_BREAKER_FAIL_RATIO = 0.8
 
+# --- PostgreSQL ---
+# Asyncpg connection DSN (loaded from environment or local .env).
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql://moomle:change_me_local_dev@localhost:5432/moomle",
+)
+# Number of discovered URLs buffered before batch-inserting into Postgres.
+POSTGRES_URL_BATCH_SIZE = 10_000
+# Maximum seconds to wait after the first buffered URL before flushing a partial batch to Postgres.
+POSTGRES_URL_FLUSH_INTERVAL = 10.0
+
 # --- Apache Kafka ---
 # Comma-separated broker addresses (overridable via environment variable).
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9094")
-# Topic used to enqueue discovered URLs and consume crawl jobs.
+# Topic used to dispatch crawl jobs from PostgreSQL to crawler consumers.
 KAFKA_URLS_TOPIC = "urls-to-crawl"
-# Number of URLs buffered by KafkaURLWorker before flushing a batch to Kafka.
-KAFKA_URL_BATCH_SIZE = 30_000
-# Maximum seconds to wait after the first buffered URL before flushing a partial batch.
-KAFKA_URL_FLUSH_INTERVAL = 30.0
-# Consumer group ID used by KafkaURLConsumerWorker for partition assignment and offsets.
+# Target number of active (unconsumed) URL messages kept in Kafka by the refiller.
+KAFKA_TARGET_ACTIVE_URLS = 100_000
+# Maximum number of pending rows claimed from PostgreSQL per refill pass.
+KAFKA_REFILL_BATCH_SIZE = 25_000
+# Seconds between Kafka backlog checks in the refiller loop.
+KAFKA_REFILL_INTERVAL = 5.0
+# Consumer group ID used by KafkaURLConsumerWorker (and queried by the refiller for lag).
 KAFKA_CONSUMER_GROUP_ID = os.getenv("KAFKA_CONSUMER_GROUP_ID", "moomle-crawler")
 # Target number of jobs kept pre-fetched in RAM by KafkaURLConsumerWorker (and frontier high-water mark).
 KAFKA_JOB_BUFFER_SIZE = 30_000

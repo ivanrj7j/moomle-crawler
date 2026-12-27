@@ -64,9 +64,9 @@ class ParserWorker(Worker):
                     self._executor, _parse, content, url
                 )
                 if self._context is not None:
-                    if self._context.kafkaURLWorker is not None:
+                    if self._context.postgresURLWorker is not None:
                         for discoveredUrl, _ in extracted:
-                            await self._context.kafkaURLWorker.postURL(discoveredUrl)
+                            await self._context.postgresURLWorker.postURL(discoveredUrl)
                     elif self._context.frontier is not None:
                         frontCount = self._context.frontier.politeFrontier.f
                         for discoveredUrl, _ in extracted:

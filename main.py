@@ -12,6 +12,7 @@ from src.workers import (
     KafkaURLConsumerWorker,
     KafkaURLWorker,
     ParserWorker,
+    PostgresURLWorker,
     RequesterWorker,
 )
 
@@ -86,10 +87,11 @@ async def reportProgress(
     resourceMonitor: ResourceMonitor,
     logger: Logger,
     stats: dict[str, int],
+    postgresURLWorker: PostgresURLWorker | None = None,
     kafkaURLWorker: KafkaURLWorker | None = None,
     kafkaConsumerWorker: KafkaURLConsumerWorker | None = None,
 ) -> None:
-    """Print and log a compact progress line with resource, worker, Kafka, and frontier stats."""
+    """Print and log a compact progress line with resource, worker, Postgres, Kafka, and frontier stats."""
     while True:
         await asyncio.sleep(reportInterval)
         snap = resourceMonitor.snapshot()
@@ -105,11 +107,16 @@ async def reportProgress(
         oldestStr = (
             f" max={oldest['elapsedSec']:.1f}s {oldest['host']}" if oldest else ""
         )
+        pgStr = (
+            f"PG: {postgresURLWorker.completed:,} (q={postgresURLWorker.inQueue.qsize()}) | "
+            if postgresURLWorker is not None
+            else ""
+        )
         kafkaStr = ""
         if kafkaConsumerWorker is not None and kafkaURLWorker is not None:
             kafkaStr = (
                 f"Kafka: in={kafkaConsumerWorker.inQueue.qsize():,} "
-                f"out={kafkaURLWorker.completed:,} | "
+                f"active={kafkaURLWorker.lastActive:,} out={kafkaURLWorker.completed:,} | "
             )
         line = (
             f"[{snap['elapsedSec']:6.1f}s] "
@@ -121,6 +128,7 @@ async def reportProgress(
             f"RAM: {mem['rssMb']:.0f}MB | "
             f"Net: {net['openConnections']}s {net['recvRateKbps']:.0f}KB/s | "
             f"Loop: {loopInfo['lagMaxMs']:.1f}ms | "
+            f"{pgStr}"
             f"{kafkaStr}"
             f"Fast: {fr['fastUrls']:,} (h={fr['fastHosts']:,}) | Low: {fr['lowUrls']:,} | "
             f"Polite: {fr['politeTotal']:,} (f={fr['politeFront']:,}, b={fr['politeBack']:,}, h={fr['politeHosts']}/{fr['politeCap']}) | "
@@ -155,6 +163,7 @@ async def main() -> None:
     logger = Logger()
     parserWorker = ParserWorker(parserConcurrency)
     requestWorker = RequesterWorker(requesterConcurrency)
+    postgresURLWorker = PostgresURLWorker()
     kafkaURLWorker = KafkaURLWorker()
     kafkaConsumerWorker = KafkaURLConsumerWorker()
     # Bounded queue gives instant event-driven backpressure with no polling sleep.
@@ -163,6 +172,7 @@ async def main() -> None:
         logger=logger,
         requestWorker=requestWorker,
         parserWorker=parserWorker,
+        postgresURLWorker=postgresURLWorker,
         kafkaURLWorker=kafkaURLWorker,
         kafkaConsumerWorker=kafkaConsumerWorker,
     )
@@ -194,6 +204,7 @@ async def main() -> None:
     dispatchTask: asyncio.Task | None = None
     enqueueTask: asyncio.Task | None = None
     finalSnap: dict | None = None
+    storageSummary: str | None = None
 
     try:
         await logger.log(
@@ -204,6 +215,7 @@ async def main() -> None:
             source="main",
         )
         await resourceMonitor.start()
+        await postgresURLWorker.start(context)
         await kafkaURLWorker.start(context)
         await kafkaConsumerWorker.start(context)
         await parserWorker.start(context)
@@ -213,7 +225,12 @@ async def main() -> None:
         dispatchTask = asyncio.create_task(dispatchUrls(frontier, requestWorker))
         reporterTask = asyncio.create_task(
             reportProgress(
-                resourceMonitor, logger, stats, kafkaURLWorker, kafkaConsumerWorker
+                resourceMonitor,
+                logger,
+                stats,
+                postgresURLWorker,
+                kafkaURLWorker,
+                kafkaConsumerWorker,
             )
         )
 
@@ -224,13 +241,15 @@ async def main() -> None:
             isDry = (
                 frontier.isEmpty()
                 and kafkaConsumerWorker.inQueue.empty()
+                and postgresURLWorker.inQueue.empty()
                 and requestWorker.inQueue.empty()
                 and parserWorker.inQueue.empty()
                 and parserWorker.outQueue.empty()
             )
             if isDry:
                 idleTicks += 1
-                if idleTicks >= 20:
+                # Wait up to 6s so cold-start Postgres -> Kafka -> consumer refills don't trigger early exit.
+                if idleTicks >= 120:
                     break
             else:
                 idleTicks = 0
@@ -259,12 +278,37 @@ async def main() -> None:
             enqueueTask.cancel()
             await asyncio.gather(enqueueTask, return_exceptions=True)
 
+        # Read live Kafka backlog, then stop refiller before flushing & closing Postgres pool.
+        try:
+            kafkaLeft = await kafkaURLWorker.getActiveCount()
+        except Exception:
+            kafkaLeft = kafkaURLWorker.lastActive
         await kafkaURLWorker.stop()
+        await postgresURLWorker.flushPending()
+
+        dbCounts: dict[str, int] = {}
+        try:
+            dbCounts = await postgresURLWorker.getStatusCounts()
+        except Exception as error:
+            await logger.log(
+                f"Failed to query final Postgres URL counts: {type(error).__name__}: {error}",
+                level="WARNING",
+                source="main",
+            )
+        dbTotal = sum(dbCounts.values())
+        breakdown = ", ".join(f"{k}={v:,}" for k, v in sorted(dbCounts.items()))
+        storageSummary = (
+            f"Storage: Kafka active={kafkaLeft:,} (topic={config.KAFKA_URLS_TOPIC}) | "
+            f"Postgres urls={dbTotal:,}" + (f" ({breakdown})" if breakdown else "")
+        )
+
+        await postgresURLWorker.stop()
 
         finalSnap = resourceMonitor.snapshot()
         await resourceMonitor.stop()
         summaryLine = formatSnapshotSummary(finalSnap)
         await logger.log(summaryLine, source="monitor")
+        await logger.log(storageSummary, source="monitor")
         await logger.log(
             f"Crawler stopping (parsed={stats['parsed']}, reqs={requestWorker.completed}, seen={len(frontier.seen)})",
             source="main",
@@ -292,6 +336,8 @@ async def main() -> None:
     )
     if finalSnap is not None:
         print(formatSnapshotSummary(finalSnap))
+    if storageSummary is not None:
+        print(storageSummary)
 
 
 if __name__ == "__main__":

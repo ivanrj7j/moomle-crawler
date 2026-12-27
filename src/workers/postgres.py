@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import time
+from typing import TYPE_CHECKING
+from urllib.parse import urlparse
+
+import asyncpg
+
+import src.config as config
+
+from ..frontier.hostUtils import groupHost
+from .worker import Worker
+
+if TYPE_CHECKING:
+    from ..context import Context
+
+_INSERT_SQL = """
+    INSERT INTO urls (url_hash, url, host, priority)
+    VALUES ($1, $2, $3, $4)
+    ON CONFLICT (url_hash) DO NOTHING
+"""
+
+
+def _hashKey(key: str) -> bytes:
+    """Return a 16-byte BLAKE2b digest for compact PRIMARY KEY deduplication."""
+    return hashlib.blake2b(key.encode("utf-8"), digest_size=16).digest()
+
+
+def _extractHost(url: str) -> str:
+    """Return the grouped base domain for url (falling back to raw netloc)."""
+    netloc = urlparse(url).netloc.lower().split(":", 1)[0]
+    return groupHost(netloc) if netloc else ""
+
+
+class PostgresURLWorker(Worker):
+    """Buffers discovered URLs and batch-inserts unique rows into PostgreSQL."""
+
+    def __init__(
+        self,
+        dsn: str = config.DATABASE_URL,
+        batchSize: int = config.POSTGRES_URL_BATCH_SIZE,
+        flushInterval: float = config.POSTGRES_URL_FLUSH_INTERVAL,
+        minPoolSize: int = 1,
+        maxPoolSize: int = 4,
+    ):
+        """Initialize the single-task PostgreSQL URL writer with batch and timer thresholds."""
+        super().__init__(concurrency=1)
+        self._dsn = dsn
+        self._batchSize = batchSize
+        self._flushInterval = flushInterval
+        self._minPoolSize = minPoolSize
+        self._maxPoolSize = maxPoolSize
+        self._pool: asyncpg.Pool | None = None
+        self._buffer: list[tuple[bytes, str, str, int]] = []
+        self._submittedKeys: set[str] = set()
+
+    @property
+    def pool(self) -> asyncpg.Pool | None:
+        """Expose the shared asyncpg pool so downstream workers (e.g. KafkaURLWorker) can reuse it."""
+        return self._pool
+
+    async def getStatusCounts(self) -> dict[str, int]:
+        """Return {status: count} for all rows currently stored in the urls table."""
+        if self._pool is None:
+            return {}
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT status, count(*) AS cnt FROM urls GROUP BY status"
+            )
+        return {row["status"]: int(row["cnt"]) for row in rows}
+
+    async def flushPending(self) -> None:
+        """Drain queued rows and flush any buffered batch into PostgreSQL without closing the pool."""
+        await self.inQueue.join()
+        if self._buffer:
+            await self._flush(reason="shutdown")
+
+    async def start(self, context: Context | None = None):
+        """Create the asyncpg connection pool and start the batching writer task."""
+        if self._pool is None:
+            self._pool = await asyncpg.create_pool(
+                dsn=self._dsn,
+                min_size=self._minPoolSize,
+                max_size=self._maxPoolSize,
+            )
+        await super().start(context)
+
+    async def stop(self):
+        """Drain queued URLs, flush any leftover buffer to PostgreSQL, and close the pool."""
+        try:
+            await super().stop()
+            if self._buffer:
+                await self._flush(reason="shutdown")
+        finally:
+            if self._pool is not None:
+                await self._pool.close()
+                self._pool = None
+
+    async def postURL(self, url: str, priority: int = 0) -> None:
+        """Deduplicate against frontier.seen and submittedKeys, then queue url for PostgreSQL."""
+        frontier = self._context.frontier if self._context is not None else None
+        if frontier is not None:
+            key = frontier.canonicalKey(url)
+            if key in frontier.seen or key in self._submittedKeys:
+                return
+            self._submittedKeys.add(key)
+        else:
+            key = url.strip()
+            if key in self._submittedKeys:
+                return
+            self._submittedKeys.add(key)
+
+        row = (_hashKey(key), url, _extractHost(url), priority)
+        await self.inQueue.put(row)
+
+    async def _flush(self, reason: str) -> None:
+        """Bulk-insert buffered URL rows into PostgreSQL and log the outcome."""
+        if not self._buffer or self._pool is None:
+            return
+
+        batch = self._buffer
+        self._buffer = []
+        count = len(batch)
+        t0 = time.perf_counter()
+        try:
+            async with self._pool.acquire() as conn:
+                await conn.executemany(_INSERT_SQL, batch)
+        except Exception as error:
+            self.workerStats[0].errors += count
+            await self._log(
+                f"Failed to save {count:,} URLs to PostgreSQL "
+                f"(reason={reason}): {type(error).__name__}: {error}",
+                level="ERROR",
+                source="postgres",
+            )
+            return
+
+        elapsedMs = (time.perf_counter() - t0) * 1000.0
+        self.completed += count
+        self.workerStats[0].completed += count
+        await self._log(
+            f"Saved {count:,} URLs to PostgreSQL in {elapsedMs:.0f}ms "
+            f"(reason={reason}, total={self.completed:,})",
+            source="postgres",
+        )
+        if self._context is not None and self._context.kafkaURLWorker is not None:
+            self._context.kafkaURLWorker.wake()
+
+    async def _process(self, workerID: int):
+        """Buffer rows and flush whenever batchSize is hit or flushInterval elapses from the first row."""
+        lastFlush = time.monotonic()
+        while True:
+            if not self._buffer:
+                row = await self.inQueue.get()
+                lastFlush = time.monotonic()
+            else:
+                remaining = self._flushInterval - (time.monotonic() - lastFlush)
+                if remaining <= 0:
+                    await self._flush(reason="timer")
+                    lastFlush = time.monotonic()
+                    continue
+
+                try:
+                    row = await asyncio.wait_for(self.inQueue.get(), timeout=remaining)
+                except TimeoutError:
+                    await self._flush(reason="timer")
+                    lastFlush = time.monotonic()
+                    continue
+
+            self._buffer.append(row)
+            self.inQueue.task_done()
+            if len(self._buffer) >= self._batchSize:
+                await self._flush(reason="batch")
+                lastFlush = time.monotonic()

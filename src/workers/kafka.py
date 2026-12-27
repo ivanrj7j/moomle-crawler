@@ -4,7 +4,9 @@ import asyncio
 import time
 from typing import TYPE_CHECKING
 
-from aiokafka import AIOKafkaProducer
+import asyncpg
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
+from aiokafka.admin import AIOKafkaAdminClient
 
 import src.config as config
 
@@ -13,117 +15,240 @@ from .worker import Worker
 if TYPE_CHECKING:
     from ..context import Context
 
+_CLAIM_SQL = """
+    UPDATE urls
+    SET status = 'queued', queued_at = now()
+    WHERE url_hash IN (
+        SELECT url_hash
+        FROM urls
+        WHERE status = 'pending'
+        ORDER BY priority ASC, discovered_at ASC
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED
+    )
+    RETURNING url_hash, url, host
+"""
+
+_RELEASE_SQL = """
+    UPDATE urls
+    SET status = 'pending', queued_at = NULL
+    WHERE url_hash = ANY($1::bytea[])
+"""
+
 
 class KafkaURLWorker(Worker):
-    """Buffers discovered URLs and publishes them to Kafka every batchSize URLs or flushInterval seconds."""
+    """Refills Kafka urls-to-crawl from PostgreSQL to maintain targetActive unconsumed messages."""
 
     def __init__(
         self,
         bootstrapServers: str = config.KAFKA_BOOTSTRAP_SERVERS,
         topic: str = config.KAFKA_URLS_TOPIC,
-        batchSize: int = config.KAFKA_URL_BATCH_SIZE,
-        flushInterval: float = config.KAFKA_URL_FLUSH_INTERVAL,
+        consumerGroupId: str = config.KAFKA_CONSUMER_GROUP_ID,
+        targetActive: int = config.KAFKA_TARGET_ACTIVE_URLS,
+        refillBatchSize: int = config.KAFKA_REFILL_BATCH_SIZE,
+        refillInterval: float = config.KAFKA_REFILL_INTERVAL,
+        dsn: str = config.DATABASE_URL,
         compressionType: str = "gzip",
     ):
-        """Initialize the single-task Kafka URL producer with batch-size and timer thresholds."""
+        """Initialize the PostgreSQL-to-Kafka URL refiller."""
         super().__init__(concurrency=1)
         self._bootstrapServers = bootstrapServers
         self._topic = topic
-        self._batchSize = batchSize
-        self._flushInterval = flushInterval
+        self._consumerGroupId = consumerGroupId
+        self._targetActive = targetActive
+        self._refillBatchSize = refillBatchSize
+        self._refillInterval = refillInterval
+        self._dsn = dsn
         self._compressionType = compressionType
+
         self._producer: AIOKafkaProducer | None = None
-        self._buffer: list[str] = []
-        self._publishedKeys: set[str] = set()
+        self._admin: AIOKafkaAdminClient | None = None
+        self._metaConsumer: AIOKafkaConsumer | None = None
+        self._pool: asyncpg.Pool | None = None
+        self._ownsPool = False
+        self._wakeup = asyncio.Event()
+        self.lastActive = 0
+
+    def wake(self) -> None:
+        """Wake the refill loop immediately (e.g. after PostgresURLWorker persists new URLs)."""
+        self._wakeup.set()
 
     async def start(self, context: Context | None = None):
-        """Create and start the AIOKafkaProducer, then launch the batching worker task."""
+        """Connect Kafka producer/metadata clients and attach (or open) the PostgreSQL pool."""
+        if (
+            context is not None
+            and context.postgresURLWorker is not None
+            and context.postgresURLWorker.pool is not None
+        ):
+            self._pool = context.postgresURLWorker.pool
+            self._ownsPool = False
+        elif self._pool is None:
+            self._pool = await asyncpg.create_pool(
+                dsn=self._dsn, min_size=1, max_size=2
+            )
+            self._ownsPool = True
+
         if self._producer is None:
             self._producer = AIOKafkaProducer(
                 bootstrap_servers=self._bootstrapServers,
                 compression_type=self._compressionType,
             )
             await self._producer.start()
+
+        if self._admin is None:
+            self._admin = AIOKafkaAdminClient(bootstrap_servers=self._bootstrapServers)
+            await self._admin.start()
+
+        if self._metaConsumer is None:
+            # No group_id so end_offsets() never joins or rebalances the consumer group.
+            self._metaConsumer = AIOKafkaConsumer(
+                bootstrap_servers=self._bootstrapServers,
+                enable_auto_commit=False,
+            )
+            await self._metaConsumer.start()
+
         await super().start(context)
+        await self._log(
+            f"Kafka refiller started (topic='{self._topic}', group='{self._consumerGroupId}', "
+            f"targetActive={self._targetActive:,}, batchSize={self._refillBatchSize:,})",
+            source="kafka",
+        )
 
     async def stop(self):
-        """Drain queued URLs, flush any remaining buffer to Kafka, and stop the producer."""
+        """Cancel the refill loop and close Kafka clients (and the DB pool if owned)."""
+        for task in self._tasks:
+            task.cancel()
         try:
-            await super().stop()
-            if self._buffer:
-                await self._flush(reason="shutdown")
+            if self._tasks:
+                await asyncio.gather(*self._tasks, return_exceptions=True)
         finally:
+            self._tasks = []
+            if self._metaConsumer is not None:
+                await self._metaConsumer.stop()
+                self._metaConsumer = None
+            if self._admin is not None:
+                await self._admin.close()
+                self._admin = None
             if self._producer is not None:
                 await self._producer.stop()
                 self._producer = None
+            if self._ownsPool and self._pool is not None:
+                await self._pool.close()
+                self._pool = None
+            await self._log(
+                f"Kafka refiller stopped (total={self.completed:,}, lastActive={self.lastActive:,})",
+                source="kafka",
+            )
 
-    async def postURL(self, url: str) -> None:
-        """Deduplicate against frontier.seen and publishedKeys, then enqueue url for Kafka."""
-        frontier = self._context.frontier if self._context is not None else None
-        if frontier is not None:
-            key = frontier.canonicalKey(url)
-            if key in frontier.seen or key in self._publishedKeys:
-                return
-            self._publishedKeys.add(key)
-        await self.inQueue.put(url)
+    async def getActiveCount(self) -> int:
+        """Return total unconsumed messages across all topic partitions for consumerGroupId."""
+        assert self._producer is not None
+        assert self._admin is not None
+        assert self._metaConsumer is not None
 
-    async def _flush(self, reason: str) -> None:
-        """Publish the current buffer to Kafka and log the outcome."""
-        if not self._buffer or self._producer is None:
-            return
+        partitions = await self._producer.partitions_for(self._topic)
+        if not partitions:
+            return 0
+        tps = [TopicPartition(self._topic, p) for p in partitions]
+        endOffsets = await self._metaConsumer.end_offsets(tps)
+        committedOffsets = await self._admin.list_consumer_group_offsets(
+            self._consumerGroupId, partitions=tps
+        )
 
-        batch = self._buffer
-        self._buffer = []
-        count = len(batch)
+        active = 0
+        for tp in tps:
+            end = endOffsets.get(tp, 0)
+            meta = committedOffsets.get(tp)
+            committed = meta.offset if meta is not None and meta.offset >= 0 else 0
+            active += max(0, end - committed)
+        self.lastActive = active
+        return active
+
+    async def _refillOnce(self) -> int:
+        """Check Kafka lag, claim pending URLs from PostgreSQL if below targetActive, and publish them."""
+        if self._pool is None or self._producer is None:
+            return 0
+
+        active = await self.getActiveCount()
+        deficit = self._targetActive - active
+        if deficit <= 0:
+            return 0
+
+        limit = min(deficit, self._refillBatchSize)
         t0 = time.perf_counter()
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(_CLAIM_SQL, limit)
+
+        if not rows:
+            return 0
+
+        count = len(rows)
         try:
             futures = [
-                await self._producer.send(self._topic, value=url.encode("utf-8"))
-                for url in batch
+                await self._producer.send(
+                    self._topic,
+                    value=row["url"].encode("utf-8"),
+                    key=row["host"].encode("utf-8") if row["host"] else None,
+                )
+                for row in rows
             ]
             await asyncio.gather(*futures)
         except Exception as error:
             self.workerStats[0].errors += count
+            hashes = [row["url_hash"] for row in rows]
+            try:
+                async with self._pool.acquire() as conn:
+                    await conn.execute(_RELEASE_SQL, hashes)
+            except Exception as releaseError:
+                await self._log(
+                    f"Failed to release {count:,} queued URLs back to pending: "
+                    f"{type(releaseError).__name__}: {releaseError}",
+                    level="ERROR",
+                    source="kafka",
+                )
             await self._log(
-                f"Failed to post {count:,} URLs to Kafka topic '{self._topic}' "
-                f"(reason={reason}): {type(error).__name__}: {error}",
+                f"Failed to refill {count:,} URLs to Kafka topic '{self._topic}': "
+                f"{type(error).__name__}: {error}",
                 level="ERROR",
                 source="kafka",
             )
-            return
+            return 0
 
         elapsedMs = (time.perf_counter() - t0) * 1000.0
         self.completed += count
         self.workerStats[0].completed += count
+        self.lastActive = active + count
         await self._log(
-            f"Posted {count:,} URLs to Kafka topic '{self._topic}' in {elapsedMs:.0f}ms "
-            f"(reason={reason}, total={self.completed:,})",
+            f"Refilled {count:,} URLs to Kafka topic '{self._topic}' in {elapsedMs:.0f}ms "
+            f"(active={self.lastActive:,}/{self._targetActive:,}, total={self.completed:,})",
             source="kafka",
         )
+        return count
 
     async def _process(self, workerID: int):
-        """Buffer URLs and flush whenever batchSize is hit or flushInterval elapses, resetting the timer each flush."""
-        lastFlush = time.monotonic()
+        """Continuously refill Kafka whenever active backlog drops below targetActive."""
         while True:
-            if not self._buffer:
-                url = await self.inQueue.get()
-                lastFlush = time.monotonic()
+            self._wakeup.clear()
+            try:
+                refilled = await self._refillOnce()
+            except Exception as error:
+                self.workerStats[workerID].errors += 1
+                await self._log(
+                    f"Kafka refill check failed: {type(error).__name__}: {error}",
+                    level="ERROR",
+                    source="kafka",
+                )
+                timeout = self._refillInterval
             else:
-                remaining = self._flushInterval - (time.monotonic() - lastFlush)
-                if remaining <= 0:
-                    await self._flush(reason="timer")
-                    lastFlush = time.monotonic()
-                    continue
+                # If we filled a full batch and may still be below targetActive, loop quickly.
+                timeout = (
+                    0.1
+                    if refilled >= self._refillBatchSize
+                    and self.lastActive < self._targetActive
+                    else self._refillInterval
+                )
 
-                try:
-                    url = await asyncio.wait_for(self.inQueue.get(), timeout=remaining)
-                except TimeoutError:
-                    await self._flush(reason="timer")
-                    lastFlush = time.monotonic()
-                    continue
-
-            self._buffer.append(url)
-            self.inQueue.task_done()
-            if len(self._buffer) >= self._batchSize:
-                await self._flush(reason="batch")
-                lastFlush = time.monotonic()
+            try:
+                await asyncio.wait_for(self._wakeup.wait(), timeout=timeout)
+            except TimeoutError:
+                pass
