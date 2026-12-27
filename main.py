@@ -8,7 +8,7 @@ import src.config as config
 from src.context import Context
 from src.frontier import URLFrontier
 from src.logger import Logger
-from src.monitors import ResourceMonitor
+from src.monitors import KafkaMonitor, ResourceMonitor, SeaweedMonitor
 from src.tui import MoomleTUI
 from src.workers import (
     KafkaURLConsumerWorker,
@@ -243,6 +243,43 @@ async def reportProgress(
             await logger.log(line, source="monitor")
 
 
+async def monitorStorage(
+    tuiApp: MoomleTUI,
+    postgresURLWorker: PostgresURLWorker,
+    seaweedMonitor: SeaweedMonitor,
+    kafkaMonitor: KafkaMonitor,
+    pollInterval: float = 3.0,
+) -> None:
+    """Periodically poll Postgres URL counts, SeaweedFS stats, and Kafka topic sizes for the TUI."""
+    lastS3At = 0.0
+    s3Snap: dict | None = None
+    while True:
+        try:
+            dbCounts = await postgresURLWorker.getStatusCounts()
+        except Exception:
+            dbCounts = {}
+        try:
+            kafkaSnap = await kafkaMonitor.snapshot()
+        except Exception as error:
+            kafkaSnap = {
+                "topics": {},
+                "totalMessages": 0,
+                "error": f"{type(error).__name__}: {error}",
+            }
+        now = time.monotonic()
+        if s3Snap is None or (now - lastS3At) >= 6.0:
+            lastS3At = now
+            s3Snap = await seaweedMonitor.snapshot()
+        tuiApp.updateStorage(
+            {
+                "dbCounts": dbCounts,
+                "seaweed": s3Snap,
+                "kafka": kafkaSnap,
+            }
+        )
+        await asyncio.sleep(pollInterval)
+
+
 def formatSnapshotSummary(snap: dict) -> str:
     """Format a concise end-of-run summary from a ResourceMonitor snapshot."""
     cpu = snap["cpu"]
@@ -307,11 +344,14 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
         context=context,
         workers={"requester": requestWorker, "parser": parserWorker},
     )
+    seaweedMonitor = SeaweedMonitor() if tuiApp is not None else None
+    kafkaMonitor = KafkaMonitor() if tuiApp is not None else None
 
     stats = {"parsed": 0, "compressed": 0, "links": 0}
     startTime = time.perf_counter()
     downloadDoneTime = startTime
     reporterTask: asyncio.Task | None = None
+    storageTask: asyncio.Task | None = None
     dispatchTask: asyncio.Task | None = None
     enqueueTask: asyncio.Task | None = None
     finalSnap: dict | None = None
@@ -367,6 +407,19 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
                 tuiApp=tuiApp,
             )
         )
+        if (
+            tuiApp is not None
+            and seaweedMonitor is not None
+            and kafkaMonitor is not None
+        ):
+            storageTask = asyncio.create_task(
+                monitorStorage(
+                    tuiApp,
+                    postgresURLWorker,
+                    seaweedMonitor,
+                    kafkaMonitor,
+                )
+            )
 
         # Wait briefly for Kafka/Postgres jobs; fall back to uncrawled seeds only if none arrive.
         seedDeadline = time.monotonic() + seedWaitTimeout
@@ -426,11 +479,11 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
 
         downloadDoneTime = time.perf_counter()
     finally:
-        for task in (dispatchTask, reporterTask):
+        for task in (dispatchTask, reporterTask, storageTask):
             if task is not None:
                 task.cancel()
         await asyncio.gather(
-            *(t for t in (dispatchTask, reporterTask) if t is not None),
+            *(t for t in (dispatchTask, reporterTask, storageTask) if t is not None),
             return_exceptions=True,
         )
 
@@ -495,6 +548,10 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
         await objectStorageWorker.stop()
         await postgresStatusWorker.stop()
         await postgresURLWorker.stop()
+        if seaweedMonitor is not None:
+            await seaweedMonitor.stop()
+        if kafkaMonitor is not None:
+            await kafkaMonitor.stop()
 
         finalSnap = resourceMonitor.snapshot()
         await resourceMonitor.stop()

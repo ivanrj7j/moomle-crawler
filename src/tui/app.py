@@ -7,7 +7,9 @@ from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Footer, ProgressBar, RichLog, Static
+from textual.widgets import Footer, ProgressBar, RichLog, Static, TabbedContent, TabPane
+
+from .tabs import ResourceTab
 
 
 class MoomleTUI(App):
@@ -16,6 +18,8 @@ class MoomleTUI(App):
     CSS_PATH = Path(__file__).parent / "styles.tcss"
     TITLE = "MOOMLE"
     BINDINGS = [
+        Binding("1", "show_tab('main')", "Main", show=True),
+        Binding("2", "show_tab('resources')", "Resources", show=True),
         Binding("q", "quit_crawl", "Quit", show=True),
     ]
 
@@ -40,6 +44,8 @@ class MoomleTUI(App):
         self._cards: dict[str, tuple[Static, Static]] = {}
         self._lines: dict[str, Static] = {}
         self._eventLog: RichLog | None = None
+        self._tabs: TabbedContent | None = None
+        self._resourceTab: ResourceTab | None = None
 
     def _buildCard(
         self,
@@ -79,108 +85,149 @@ class MoomleTUI(App):
             self._targetReadout = Static(f"0 / {self._target:,}", id="target-readout")
             yield self._targetReadout
 
-        with Vertical(id="body"):
-            with Horizontal(id="progress-strip"):
-                yield Static("CRAWL PROGRESS", id="progress-label")
-                self._progressBar = ProgressBar(
-                    total=max(1, self._target),
-                    show_eta=False,
-                    show_percentage=False,
-                    id="progress-bar",
-                )
-                yield self._progressBar
-                self._progressPct = Static("0.0%", id="progress-pct")
-                yield self._progressPct
+        self._tabs = TabbedContent(initial="main")
+        with self._tabs:
+            with TabPane("MAIN", id="main"):
+                with Vertical(id="body"):
+                    with Horizontal(id="progress-strip"):
+                        yield Static("CRAWL PROGRESS", id="progress-label")
+                        self._progressBar = ProgressBar(
+                            total=max(1, self._target),
+                            show_eta=False,
+                            show_percentage=False,
+                            id="progress-bar",
+                        )
+                        yield self._progressBar
+                        self._progressPct = Static("0.0%", id="progress-pct")
+                        yield self._progressPct
 
-            with Horizontal(classes="kpi-row"):
-                yield self._buildCard(
-                    "parsed",
-                    "PARSED",
-                    f"0 / {self._target:,}",
-                    "q=0 | out=0",
-                    accent="red",
-                )
-                yield self._buildCard(
-                    "parseRate",
-                    "PARSE RATE",
-                    "0.0 /s",
-                    "pages per second",
-                    accent="yellow",
-                )
-                yield self._buildCard(
-                    "reqRate",
-                    "REQUEST RATE",
-                    "0.0 /s",
-                    "0 total | q=0",
-                    accent="red",
-                )
+                    with Horizontal(classes="kpi-row"):
+                        yield self._buildCard(
+                            "parsed",
+                            "PARSED",
+                            f"0 / {self._target:,}",
+                            "q=0 | out=0",
+                            accent="red",
+                        )
+                        yield self._buildCard(
+                            "parseRate",
+                            "PARSE RATE",
+                            "0.0 /s",
+                            "pages per second",
+                            accent="yellow",
+                        )
+                        yield self._buildCard(
+                            "reqRate",
+                            "REQUEST RATE",
+                            "0.0 /s",
+                            "0 total | q=0",
+                            accent="red",
+                        )
 
-            with Horizontal(classes="kpi-row"):
-                yield self._buildCard(
-                    "reqW",
-                    "FETCH POOL",
-                    "0/0 (0%)",
-                    "idle",
-                    accent="yellow",
-                )
-                yield self._buildCard(
-                    "parseW",
-                    "PARSE POOL",
-                    "0/0 (0%)",
-                    "cpu=0%",
-                    accent="red",
-                )
-                yield self._buildCard(
-                    "net",
-                    "NETWORK",
-                    "0 KB/s",
-                    "0 sockets",
-                    accent="yellow",
-                )
+                    with Horizontal(classes="kpi-row"):
+                        yield self._buildCard(
+                            "reqW",
+                            "FETCH POOL",
+                            "0/0 (0%)",
+                            "idle",
+                            accent="yellow",
+                        )
+                        yield self._buildCard(
+                            "parseW",
+                            "PARSE POOL",
+                            "0/0 (0%)",
+                            "cpu=0%",
+                            accent="red",
+                        )
+                        yield self._buildCard(
+                            "net",
+                            "NETWORK",
+                            "0 KB/s",
+                            "0 sockets",
+                            accent="yellow",
+                        )
 
-            with Horizontal(id="panel-row"):
-                with Vertical(classes="panel"):
-                    yield Static("SYSTEM & LOOP", classes="panel-title")
-                    self._lines["cpu"] = Static("CPU      : --", classes="kv-line")
-                    self._lines["ram"] = Static("RAM      : --", classes="kv-line")
-                    self._lines["loop"] = Static("LOOP LAG : --", classes="kv-line")
-                    self._lines["oldest"] = Static("OLDEST   : --", classes="kv-line")
-                    self._lines["seen"] = Static("SEEN     : --", classes="kv-line")
-                    for key in ("cpu", "ram", "loop", "oldest", "seen"):
-                        yield self._lines[key]
+                    with Horizontal(id="panel-row"):
+                        with Vertical(classes="panel"):
+                            yield Static("SYSTEM & LOOP", classes="panel-title")
+                            self._lines["cpu"] = Static(
+                                "CPU      : --", classes="kv-line"
+                            )
+                            self._lines["ram"] = Static(
+                                "RAM      : --", classes="kv-line"
+                            )
+                            self._lines["loop"] = Static(
+                                "LOOP LAG : --", classes="kv-line"
+                            )
+                            self._lines["oldest"] = Static(
+                                "OLDEST   : --", classes="kv-line"
+                            )
+                            self._lines["seen"] = Static(
+                                "SEEN     : --", classes="kv-line"
+                            )
+                            for key in ("cpu", "ram", "loop", "oldest", "seen"):
+                                yield self._lines[key]
 
-                with Vertical(classes="panel yellow"):
-                    yield Static("FRONTIER", classes="panel-title")
-                    self._lines["fast"] = Static("FAST     : --", classes="kv-line")
-                    self._lines["low"] = Static("LOW PRIO : --", classes="kv-line")
-                    self._lines["polite"] = Static("POLITE   : --", classes="kv-line")
-                    self._lines["limits"] = Static("429/DEAD : --", classes="kv-line")
-                    self._lines["links"] = Static("LINKS    : --", classes="kv-line")
-                    for key in ("fast", "low", "polite", "limits", "links"):
-                        yield self._lines[key]
+                        with Vertical(classes="panel yellow"):
+                            yield Static("FRONTIER", classes="panel-title")
+                            self._lines["fast"] = Static(
+                                "FAST     : --", classes="kv-line"
+                            )
+                            self._lines["low"] = Static(
+                                "LOW PRIO : --", classes="kv-line"
+                            )
+                            self._lines["polite"] = Static(
+                                "POLITE   : --", classes="kv-line"
+                            )
+                            self._lines["limits"] = Static(
+                                "429/DEAD : --", classes="kv-line"
+                            )
+                            self._lines["links"] = Static(
+                                "LINKS    : --", classes="kv-line"
+                            )
+                            for key in ("fast", "low", "polite", "limits", "links"):
+                                yield self._lines[key]
 
-                with Vertical(classes="panel"):
-                    yield Static("STORAGE & QUEUES", classes="panel-title")
-                    self._lines["pg"] = Static("POSTGRES : --", classes="kv-line")
-                    self._lines["pgStatus"] = Static("CRAWLED  : --", classes="kv-line")
-                    self._lines["s3"] = Static("S3 BLOBS : --", classes="kv-line")
-                    self._lines["kafkaUrls"] = Static(
-                        "KFK URLS : --", classes="kv-line"
-                    )
-                    self._lines["kafkaRaw"] = Static("KFK RAW  : --", classes="kv-line")
-                    for key in ("pg", "pgStatus", "s3", "kafkaUrls", "kafkaRaw"):
-                        yield self._lines[key]
+                        with Vertical(classes="panel"):
+                            yield Static("STORAGE & QUEUES", classes="panel-title")
+                            self._lines["pg"] = Static(
+                                "POSTGRES : --", classes="kv-line"
+                            )
+                            self._lines["pgStatus"] = Static(
+                                "CRAWLED  : --", classes="kv-line"
+                            )
+                            self._lines["s3"] = Static(
+                                "S3 BLOBS : --", classes="kv-line"
+                            )
+                            self._lines["kafkaUrls"] = Static(
+                                "KFK URLS : --", classes="kv-line"
+                            )
+                            self._lines["kafkaRaw"] = Static(
+                                "KFK RAW  : --", classes="kv-line"
+                            )
+                            for key in (
+                                "pg",
+                                "pgStatus",
+                                "s3",
+                                "kafkaUrls",
+                                "kafkaRaw",
+                            ):
+                                yield self._lines[key]
 
-            with Vertical(id="event-panel"):
-                yield Static("EVENT STREAM", id="event-title")
-                self._eventLog = RichLog(
-                    id="event-log",
-                    markup=True,
-                    wrap=False,
-                    auto_scroll=True,
-                    max_lines=200,
-                )
-                yield self._eventLog
+                    with Vertical(id="event-panel"):
+                        yield Static("EVENT STREAM", id="event-title")
+                        self._eventLog = RichLog(
+                            id="event-log",
+                            markup=True,
+                            wrap=False,
+                            auto_scroll=True,
+                            max_lines=200,
+                        )
+                        yield self._eventLog
+
+            with TabPane("RESOURCES", id="resources"):
+                self._resourceTab = ResourceTab()
+                yield self._resourceTab
 
         yield Footer()
 
@@ -201,6 +248,11 @@ class MoomleTUI(App):
         except Exception as error:
             self.setStatus("ERROR", "error")
             self.addEvent(f"[#ff2800]ERROR[/] {type(error).__name__}: {error}")
+
+    def action_show_tab(self, tabId: str) -> None:
+        """Switch the active console tab."""
+        if self._tabs is not None:
+            self._tabs.active = tabId
 
     async def action_quit_crawl(self) -> None:
         """Cancel the running crawl cleanly so finally blocks flush, then exit."""
@@ -371,6 +423,14 @@ class MoomleTUI(App):
             f"[#8c7d76]KFK RAW  :[/] active={payload['rawActive']:,} | "
             f"out={payload['rawOut']:,}"
         )
+
+        if self._resourceTab is not None and not overall:
+            self._resourceTab.updateMetrics(payload)
+
+    def updateStorage(self, payload: dict) -> None:
+        """Forward live Postgres, SeaweedFS, and Kafka snapshots to the Resources tab."""
+        if self._resourceTab is not None:
+            self._resourceTab.updateStorage(payload)
 
     def addEvent(self, message: str) -> None:
         """Append a Rich-formatted line to the event stream."""

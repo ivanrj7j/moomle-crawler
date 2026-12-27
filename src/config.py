@@ -76,6 +76,8 @@ RAW_PAGE_META_FLUSH_INTERVAL = 5.0
 # --- SeaweedFS (S3-Compatible Object Storage) ---
 # HTTP endpoint for the S3-compatible object store.
 S3_ENDPOINT = os.getenv("S3_ENDPOINT", "http://localhost:8333")
+# SeaweedFS master HTTP endpoint used by SeaweedMonitor (/vol/status).
+SEAWEED_MASTER_URL = os.getenv("SEAWEED_MASTER_URL", "http://localhost:9333")
 # Bucket holding zstd-compressed HTML blobs (pages/<url_hash>.zst).
 S3_BUCKET = os.getenv("S3_BUCKET", "moomle-pages")
 # Optional S3 credentials (leave empty for unauthenticated local SeaweedFS).

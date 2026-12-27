@@ -77,9 +77,139 @@ Screen {
     text-style: bold;
 }
 
+TabbedContent {
+    height: 1fr;
+    background: #0b0909;
+}
+
+Tabs {
+    background: #100b0b;
+    border-bottom: solid #2e1d1d;
+    height: 2;
+}
+
+Tab {
+    color: #8c7d76;
+    padding: 0 3;
+    text-style: bold;
+    height: 1;
+}
+
+Tab.-active {
+    color: #0b0909;
+    background: #ffd000;
+    text-style: bold;
+}
+
+Tab:hover {
+    color: #f4f1ea;
+    background: #241515;
+}
+
+Tab.-active:hover {
+    color: #0b0909;
+    background: #ffd000;
+}
+
+TabPane {
+    padding: 0;
+    background: #0b0909;
+}
+
 #body {
     padding: 1 2;
     height: 1fr;
+}
+
+/* Resource monitor tab */
+#res-root {
+    padding: 1 2;
+    height: 1fr;
+}
+
+#res-left {
+    width: 62%;
+    height: 1fr;
+    margin-right: 1;
+}
+
+#res-right {
+    width: 38%;
+    height: 1fr;
+}
+
+.graph-row {
+    height: 1fr;
+    margin-bottom: 1;
+}
+
+.graph-row:last-of-type {
+    margin-bottom: 0;
+}
+
+.graph-panel {
+    width: 1fr;
+    height: 1fr;
+    background: #140f0f;
+    border: solid #2e1d1d;
+    border-top: heavy #dc0000;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+.graph-panel.yellow {
+    border-top: heavy #ffd000;
+}
+
+.graph-panel:last-of-type {
+    margin-right: 0;
+}
+
+.graph-header {
+    height: 1;
+    margin-bottom: 0;
+}
+
+.graph-title {
+    width: auto;
+    color: #ffd000;
+    text-style: bold;
+    padding-right: 2;
+}
+
+.graph-value {
+    width: 1fr;
+    content-align: right middle;
+    color: #f4f1ea;
+}
+
+.graph-canvas {
+    width: 1fr;
+    height: 1fr;
+    background: #0e0a0a;
+}
+
+.graph-footer {
+    height: 1;
+    color: #8c7d76;
+}
+
+.side-panel {
+    height: auto;
+    min-height: 7;
+    background: #140f0f;
+    border: solid #2e1d1d;
+    border-top: heavy #dc0000;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+.side-panel.yellow {
+    border-top: heavy #ffd000;
+}
+
+#kafka-topics-list {
+    height: auto;
 }
 
 #progress-strip {
