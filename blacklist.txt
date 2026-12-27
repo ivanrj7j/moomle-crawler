@@ -39,3 +39,10 @@
 ^https?://(?:www|go|legacy)\.si\.edu(?:/|$)
 ^https?://si\.edu(?:/|$)
 ^https?://(?:[a-z0-9-]+\.)?toolforge\.org(?:/|$)
+
+# Block share-intent composers, login walls, map directions, and job-filter traps.
+^https?://(?:www\.)?bsky\.app/intent/
+^https?://(?:www\.)?facebook\.com/sharer(?:\.php)?(?:\?|/|$)
+^https?://(?:www\.)?openstreetmap\.org/directions(?:\?|/|$)
+^https?://(?:www\.)?instagram\.com/accounts/login(?:\?|/|$)
+^https?://(?:www\.)?nbcunicareers\.com/find-a-job(?:\?|/|$)

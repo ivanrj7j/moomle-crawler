@@ -4,9 +4,82 @@ from urllib.parse import urljoin, urlparse
 
 _CHUNK_SIZE = 50
 _UNSAFE_TO_MERGE = re.compile(r"\\[1-9]|\(\?P[<=]")
+_BINARY_EXTENSIONS = frozenset(
+    {
+        ".pdf",
+        ".djvu",
+        ".doc",
+        ".docx",
+        ".xls",
+        ".xlsx",
+        ".ppt",
+        ".pptx",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".7z",
+        ".rar",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".gif",
+        ".webp",
+        ".svg",
+        ".ico",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".avif",
+        ".mp3",
+        ".mp4",
+        ".wav",
+        ".ogg",
+        ".flac",
+        ".avi",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".eot",
+        ".css",
+        ".js",
+        ".json",
+        ".xml",
+        ".rss",
+        ".atom",
+        ".csv",
+        ".epub",
+        ".mobi",
+        ".exe",
+        ".dmg",
+        ".iso",
+        ".bin",
+        ".apk",
+    }
+)
 _BLACKLIST_CACHE: dict[
     tuple[Path, int], tuple[list[re.Pattern[str]], list[re.Pattern[str]]]
 ] = {}
+
+
+def _hasBinaryExtension(url: str) -> bool:
+    """Return True if the URL path ends with a known non-HTML binary/media extension."""
+    _, sep, rest = url.partition("://")
+    if not sep:
+        return False
+    _, slash, pathAndQuery = rest.partition("/")
+    if not slash:
+        return False
+    path = pathAndQuery.partition("?")[0]
+    lastSegment = path.rsplit("/", 1)[-1]
+    dot = lastSegment.rfind(".")
+    if dot <= 0:
+        return False
+    return lastSegment[dot:].lower() in _BINARY_EXTENSIONS
 
 
 class URLParser:
@@ -109,6 +182,9 @@ class URLParser:
             return None
 
         resolved = resolved.split("#", 1)[0]
+
+        if _hasBinaryExtension(resolved):
+            return None
 
         # Check blockers AFTER resolving so relative links (e.g. /wiki/Special:...) match ^https?:// rules.
         for blocker in self._fastBlockers:

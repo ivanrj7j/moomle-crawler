@@ -27,6 +27,19 @@ _LOW_PRIORITY_HOSTS = {
     "aleph.nkp.cz",
 }
 
+_TRACKING_PARAMS = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "msclkid",
+        "mc_cid",
+        "mc_eid",
+        "ref_src",
+        "ref_url",
+        "igshid",
+    }
+)
+
 
 class URLFrontier:
     """Hybrid frontier: fast FIFO queue, Mercator politeness for 429s, low-priority slow queue."""
@@ -81,18 +94,51 @@ class URLFrontier:
         self._wakeup.set()
 
     def _parseKeyAndNetloc(self, url: str) -> tuple[str, str]:
-        """Return (seenKey, rawHost) via string partitioning without calling urlparse()."""
-        scheme, sep, rest = url.partition("://")
+        """Return (canonicalSeenKey, rawHost) via string partitioning without calling urlparse()."""
+        _, sep, rest = url.partition("://")
         if not sep:
             return url, ""
-        authority, slash, path = rest.partition("/")
+
+        authority, _, pathAndQuery = rest.partition("/")
+        qInAuth = authority.find("?")
+        if qInAuth != -1:
+            pathAndQuery = authority[qInAuth:]
+            authority = authority[:qInAuth]
+
         lowerAuthority = authority.lower()
-        seenKey = f"{scheme.lower()}://{lowerAuthority}{slash}{path}"
-        rawHost = lowerAuthority.split(":", 1)[0]
+        if lowerAuthority.startswith("["):
+            rawHost = lowerAuthority
+            canonAuth = lowerAuthority
+        else:
+            rawHost, _, port = lowerAuthority.partition(":")
+            canonHost = rawHost.removeprefix("www.")
+            canonAuth = (
+                f"{canonHost}:{port}"
+                if port and port not in ("80", "443")
+                else canonHost
+            )
+
+        path, qSep, query = pathAndQuery.partition("?")
+        cleanPath = path.rstrip("/")
+        seenKey = f"{canonAuth}/{cleanPath}" if cleanPath else canonAuth
+
+        if qSep and query:
+            kept: list[str] = []
+            for part in query.split("&"):
+                if not part:
+                    continue
+                key = part.partition("=")[0].lower()
+                if key.startswith("utm_") or key in _TRACKING_PARAMS:
+                    continue
+                kept.append(part)
+            if kept:
+                kept.sort()
+                seenKey = f"{seenKey}?{'&'.join(kept)}"
+
         return seenKey, rawHost
 
     def _seenKey(self, url: str) -> str:
-        """Lowercase only scheme and host so duplicate domains deduplicate while paths stay exact."""
+        """Normalize scheme, www., default port, trailing slash, and tracking params while keeping paths exact."""
         return self._parseKeyAndNetloc(url)[0]
 
     def push(self, url: str, priority: int = 0) -> None:

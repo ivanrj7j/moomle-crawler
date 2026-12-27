@@ -43,6 +43,14 @@ class Requester:
                     if contentType and not any(
                         t in contentType for t in ("text/html", "application/xhtml+xml")
                     ):
+                        if (
+                            self._context is not None
+                            and self._context.logger is not None
+                        ):
+                            await self._context.logger.log(
+                                f"Skipped non-HTML ({contentType}) for {url}",
+                                source="requester",
+                            )
                         return None
                     text = await response.text(errors="replace")
                     if self._context is not None and self._context.logger is not None:
