@@ -1,3 +1,5 @@
+import os
+
 COMPRESSION_LEVEL = 6
 TIMEOUT = 15
 POLITENESS_DELAY = 0.8
@@ -13,6 +15,10 @@ REQUESTER_CONCURRENCY = 125
 PARSER_CONCURRENCY = 16
 LOG_DIR = "logs"
 LOG_FLUSH_SIZE = 1000
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9094")
+KAFKA_URLS_TOPIC = "urls-to-crawl"
+KAFKA_URL_BATCH_SIZE = 30_000
+KAFKA_URL_FLUSH_INTERVAL = 30.0
 DEFAULT_HEADERS = headers = {
     "User-Agent": "moomle/0.1.0 (educational search engine; https://github.com/ivanrj7j/moomle)"
 }

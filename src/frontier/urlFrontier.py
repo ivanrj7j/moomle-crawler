@@ -155,15 +155,18 @@ class URLFrontier:
         """Normalize scheme, www., default port, trailing slash, and tracking params while keeping paths exact."""
         return self._parseKeyAndNetloc(url)[0]
 
-    def push(self, url: str, priority: int = 0) -> None:
-        """Deduplicate url and route it to MercatorFrontier (if 429'd) or the fast queue."""
+    def push(self, url: str, priority: int = 0) -> bool:
+        """Deduplicate url and route it to MercatorFrontier (if 429'd) or the fast queue.
+
+        Returns True if the URL was newly seen and enqueued, False if duplicate or dead.
+        """
         seenKey, netloc = self._parseKeyAndNetloc(url)
         if seenKey in self.seen:
-            return
+            return False
 
         self.seen.add(seenKey)
         if netloc in self._context.deadHosts:
-            return
+            return False
 
         host = groupHost(netloc)
         if self._context.rateLimitedHosts and self.isRateLimited(host):
@@ -174,6 +177,7 @@ class URLFrontier:
             self._enqueueFast(url, host, priority)
 
         self._wakeup.set()
+        return True
 
     def _enqueueFast(self, url: str, host: str, priority: int) -> None:
         """Append url to its host bucket in O(1) and schedule new hosts into the active ring."""

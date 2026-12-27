@@ -8,7 +8,7 @@ from src.context import Context
 from src.frontier import URLFrontier
 from src.logger import Logger
 from src.monitors import ResourceMonitor
-from src.workers import ParserWorker, RequesterWorker
+from src.workers import KafkaURLWorker, ParserWorker, RequesterWorker
 
 targetDownloads = 10000
 runLabel = "c125-w125"
@@ -66,8 +66,9 @@ async def enqueueDiscovered(
     parserWorker: ParserWorker,
     frontier: URLFrontier,
     stats: dict[str, int],
+    kafkaURLWorker: KafkaURLWorker | None = None,
 ) -> None:
-    """Continuously drain parserWorker.outQueue and enqueue discovered URLs immediately."""
+    """Continuously drain parserWorker.outQueue, enqueue discovered URLs, and forward new URLs to Kafka."""
     while True:
         compressed, extracted = await parserWorker.outQueue.get()
         try:
@@ -76,7 +77,9 @@ async def enqueueDiscovered(
             stats["links"] += len(extracted)
 
             for discoveredUrl, _ in extracted:
-                frontier.push(discoveredUrl, random.randrange(frontQueueCount))
+                if frontier.push(discoveredUrl, random.randrange(frontQueueCount)):
+                    if kafkaURLWorker is not None:
+                        await kafkaURLWorker.postURL(discoveredUrl)
         finally:
             parserWorker.outQueue.task_done()
 
@@ -145,12 +148,14 @@ async def main() -> None:
     logger = Logger()
     parserWorker = ParserWorker(parserConcurrency)
     requestWorker = RequesterWorker(requesterConcurrency)
+    kafkaURLWorker = KafkaURLWorker()
     # Bounded queue gives instant event-driven backpressure with no polling sleep.
     requestWorker.inQueue = asyncio.Queue(maxsize=maxQueuedUrls)
     context = Context(
         logger=logger,
         requestWorker=requestWorker,
         parserWorker=parserWorker,
+        kafkaURLWorker=kafkaURLWorker,
     )
     frontier = URLFrontier(
         context=context,
@@ -190,11 +195,12 @@ async def main() -> None:
             source="main",
         )
         await resourceMonitor.start()
+        await kafkaURLWorker.start(context)
         await parserWorker.start(context)
         await requestWorker.start(context)
 
         enqueueTask = asyncio.create_task(
-            enqueueDiscovered(parserWorker, frontier, stats)
+            enqueueDiscovered(parserWorker, frontier, stats, kafkaURLWorker)
         )
         dispatchTask = asyncio.create_task(dispatchUrls(frontier, requestWorker))
         reporterTask = asyncio.create_task(
@@ -240,6 +246,8 @@ async def main() -> None:
             await parserWorker.outQueue.join()
             enqueueTask.cancel()
             await asyncio.gather(enqueueTask, return_exceptions=True)
+
+        await kafkaURLWorker.stop()
 
         finalSnap = resourceMonitor.snapshot()
         await resourceMonitor.stop()
