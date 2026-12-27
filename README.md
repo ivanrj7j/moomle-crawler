@@ -101,7 +101,9 @@ uv run main.py
 | `POLITENESS_DELAY` | `0.8` | Minimum delay (seconds) between requests to a rate-limited host in `MercatorFrontier` |
 | `POLITENESS_COOLDOWN` | `60` | Seconds a host stays in `MercatorFrontier` after returning HTTP `429` |
 | `FAST_REQUEST_RATIO` | `4` | Fast-to-polite pop ratio (`4:1`) when both queues are ready |
-| `FAST_WINDOW` | `50` | Max distinct hosts rotating concurrently in the O(1) fast-queue active ring |
+| `FAST_WINDOW` | `125` | Max distinct hosts rotating concurrently in the O(1) fast-queue active ring |
+| `REQUESTER_CONCURRENCY` | `125` | Default concurrent fetch tasks in `RequesterWorker` |
+| `PARSER_CONCURRENCY` | `16` | Default concurrent parse/compress tasks and dedicated parser threads |
 | `LOG_DIR` | `"logs"` | Default directory for log files (auto-created, gitignored) |
 | `LOG_FLUSH_SIZE` | `1000` | Number of buffered log entries before auto-flushing to disk |
 | `DEFAULT_HEADERS` | `moomle/0.1.0 ...` | Default `User-Agent` header sent on requests |
@@ -111,11 +113,11 @@ uv run main.py
 | Setting | Default | Description |
 | :--- | :--- | :--- |
 | `targetDownloads` | `10000` | Stop once this many pages have been parsed |
-| `runLabel` | `"fast-window-50"` | Label written to startup logs to identify crawl runs |
-| `requesterConcurrency` | `50` | Number of concurrent fetch tasks |
-| `parserConcurrency` | `16` | Number of concurrent parse/compress tasks and dedicated parser threads |
+| `runLabel` | `"c125-w125"` | Label written to startup logs to identify crawl runs |
+| `requesterConcurrency` | `config.REQUESTER_CONCURRENCY` | Number of concurrent fetch tasks (`TCPConnector` defaults to `max(100, concurrency * 2)`) |
+| `parserConcurrency` | `config.PARSER_CONCURRENCY` | Number of concurrent parse/compress tasks and dedicated parser threads |
 | `frontQueueCount` | `3` | Number of priority front queues in `MercatorFrontier` |
-| `backQueueCount` | `150` | Max concurrent host back queues in `MercatorFrontier` (`requesterConcurrency * 3`) |
+| `backQueueCount` | `375` | Max concurrent host back queues in `MercatorFrontier` (`requesterConcurrency * 3`) |
 | `fastPerPolite` | `config.FAST_REQUEST_RATIO` | Fast-to-polite pop ratio passed to `URLFrontier` |
 | `fastWindow` | `config.FAST_WINDOW` | Active host ring size passed to `URLFrontier` |
 | `politenessDelay` | `config.POLITENESS_DELAY` | Per-host delay passed to `MercatorFrontier` |

@@ -4,7 +4,7 @@ import time
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-from aiohttp import ClientConnectorDNSError, ClientSession, ClientTimeout
+from aiohttp import ClientConnectorDNSError, ClientSession, ClientTimeout, TCPConnector
 
 import src.config as config
 
@@ -20,12 +20,14 @@ class Requester:
         self,
         timeout: float = config.TIMEOUT,
         context: Context | None = None,
+        connectorLimit: int = 100,
     ):
-        """Initialize an aiohttp ClientSession with default headers, timeout, and optional context."""
+        """Initialize an aiohttp ClientSession with default headers, timeout, connector limit, and optional context."""
         self._context = context
         self.client = ClientSession(
             headers=config.DEFAULT_HEADERS,
             timeout=ClientTimeout(total=timeout),
+            connector=TCPConnector(limit=connectorLimit),
         )
 
     async def request(self, url: str):

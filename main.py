@@ -11,9 +11,9 @@ from src.monitors import ResourceMonitor
 from src.workers import ParserWorker, RequesterWorker
 
 targetDownloads = 10000
-runLabel = "fast-window-50"
-requesterConcurrency = 50
-parserConcurrency = 16
+runLabel = "c125-w125"
+requesterConcurrency = config.REQUESTER_CONCURRENCY
+parserConcurrency = config.PARSER_CONCURRENCY
 frontQueueCount = 3
 backQueueCount = requesterConcurrency * 3
 fastPerPolite = config.FAST_REQUEST_RATIO

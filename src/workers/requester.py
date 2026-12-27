@@ -19,16 +19,24 @@ class RequesterWorker(Worker):
         self,
         concurrency: int,
         timeout: float = config.TIMEOUT,
+        connectorLimit: int | None = None,
     ):
-        """Initialize the fetcher worker pool with the given concurrency and request timeout."""
+        """Initialize the fetcher worker pool with concurrency, request timeout, and connector limit."""
         super().__init__(concurrency)
         self._timeout = timeout
+        self._connectorLimit = (
+            connectorLimit if connectorLimit is not None else max(100, concurrency * 2)
+        )
         self.requester = None
 
     async def start(self, context: Context | None = None):
         """Create the shared Requester session (if needed) and start concurrent fetch tasks."""
         if self.requester is None:
-            self.requester = Requester(timeout=self._timeout, context=context)
+            self.requester = Requester(
+                timeout=self._timeout,
+                context=context,
+                connectorLimit=self._connectorLimit,
+            )
         await super().start(context)
 
     async def stop(self):
