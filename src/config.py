@@ -68,6 +68,21 @@ POSTGRES_URL_BATCH_SIZE = 10_000
 POSTGRES_URL_FLUSH_INTERVAL = 10.0
 # Number of crawled URLs buffered before batch-updating status='crawled' in Postgres.
 POSTGRES_MARK_CRAWLED_BATCH_SIZE = 1000
+# Number of uploaded raw-page metadata rows buffered before batch-inserting into Postgres.
+RAW_PAGE_META_BATCH_SIZE = 500
+# Maximum seconds to wait after the first raw-page metadata row before flushing to Postgres.
+RAW_PAGE_META_FLUSH_INTERVAL = 5.0
+
+# --- SeaweedFS (S3-Compatible Object Storage) ---
+# HTTP endpoint for the S3-compatible object store.
+S3_ENDPOINT = os.getenv("S3_ENDPOINT", "http://localhost:8333")
+# Bucket holding zstd-compressed HTML blobs (pages/<url_hash>.zst).
+S3_BUCKET = os.getenv("S3_BUCKET", "moomle-pages")
+# Optional S3 credentials (leave empty for unauthenticated local SeaweedFS).
+S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "")
+S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "")
+# Number of concurrent async S3 upload tasks in ObjectStorageWorker.
+S3_UPLOAD_CONCURRENCY = 16
 
 # --- Apache Kafka ---
 # Comma-separated broker addresses (overridable via environment variable).
@@ -86,6 +101,18 @@ KAFKA_CONSUMER_GROUP_ID = os.getenv("KAFKA_CONSUMER_GROUP_ID", "moomle-crawler")
 KAFKA_JOB_BUFFER_SIZE = 30_000
 # Where a brand-new consumer group starts reading when no offset is committed yet ("earliest" | "latest").
 KAFKA_AUTO_OFFSET_RESET = "earliest"
+# Topic carrying JSON claim-check pointers for compressed HTML blobs in SeaweedFS.
+KAFKA_RAW_PAGES_TOPIC = "raw-pages"
+# Consumer group ID of downstream raw-page processing workers (queried by RawPageRefillerWorker for lag).
+KAFKA_RAW_PAGES_GROUP_ID = os.getenv(
+    "KAFKA_RAW_PAGES_GROUP_ID", "moomle-raw-pages-processor"
+)
+# Target number of active (unconsumed) claim-check pointers kept in Kafka raw-pages.
+KAFKA_RAW_PAGES_TARGET_ACTIVE = 5_000
+# Maximum number of stored raw_pages rows claimed from PostgreSQL per refill pass.
+KAFKA_RAW_PAGES_REFILL_BATCH_SIZE = 2_500
+# Seconds between raw-pages Kafka backlog checks.
+KAFKA_RAW_PAGES_REFILL_INTERVAL = 5.0
 
 # --- Logging ---
 # Directory where buffered log files are written.

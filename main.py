@@ -11,9 +11,11 @@ from src.monitors import ResourceMonitor
 from src.workers import (
     KafkaURLConsumerWorker,
     KafkaURLWorker,
+    ObjectStorageWorker,
     ParserWorker,
     PostgresStatusWorker,
     PostgresURLWorker,
+    RawPageRefillerWorker,
     RequesterWorker,
 )
 
@@ -90,10 +92,12 @@ async def reportProgress(
     logger: Logger,
     stats: dict[str, int],
     postgresURLWorker: PostgresURLWorker | None = None,
+    objectStorageWorker: ObjectStorageWorker | None = None,
+    rawPageRefillerWorker: RawPageRefillerWorker | None = None,
     kafkaURLWorker: KafkaURLWorker | None = None,
     kafkaConsumerWorker: KafkaURLConsumerWorker | None = None,
 ) -> None:
-    """Print and log a compact progress line with resource, worker, Postgres, Kafka, and frontier stats."""
+    """Print and log a compact progress line with resource, worker, Postgres, S3, Kafka, and frontier stats."""
     while True:
         await asyncio.sleep(reportInterval)
         snap = resourceMonitor.snapshot()
@@ -114,6 +118,12 @@ async def reportProgress(
             if postgresURLWorker is not None
             else ""
         )
+        s3Str = ""
+        if objectStorageWorker is not None and rawPageRefillerWorker is not None:
+            s3Str = (
+                f"S3: {objectStorageWorker.completed:,} (q={objectStorageWorker.inQueue.qsize()}) "
+                f"RawQ: {rawPageRefillerWorker.lastActive:,} | "
+            )
         kafkaStr = ""
         if kafkaConsumerWorker is not None and kafkaURLWorker is not None:
             kafkaStr = (
@@ -131,6 +141,7 @@ async def reportProgress(
             f"Net: {net['openConnections']}s {net['recvRateKbps']:.0f}KB/s | "
             f"Loop: {loopInfo['lagMaxMs']:.1f}ms | "
             f"{pgStr}"
+            f"{s3Str}"
             f"{kafkaStr}"
             f"Fast: {fr['fastUrls']:,} (h={fr['fastHosts']:,}) | Low: {fr['lowUrls']:,} | "
             f"Polite: {fr['politeTotal']:,} (f={fr['politeFront']:,}, b={fr['politeBack']:,}, h={fr['politeHosts']}/{fr['politeCap']}) | "
@@ -167,6 +178,8 @@ async def main() -> None:
     requestWorker = RequesterWorker(requesterConcurrency)
     postgresURLWorker = PostgresURLWorker()
     postgresStatusWorker = PostgresStatusWorker()
+    objectStorageWorker = ObjectStorageWorker()
+    rawPageRefillerWorker = RawPageRefillerWorker()
     kafkaURLWorker = KafkaURLWorker()
     kafkaConsumerWorker = KafkaURLConsumerWorker()
     # Bounded queue gives instant event-driven backpressure with no polling sleep.
@@ -177,6 +190,8 @@ async def main() -> None:
         parserWorker=parserWorker,
         postgresURLWorker=postgresURLWorker,
         postgresStatusWorker=postgresStatusWorker,
+        objectStorageWorker=objectStorageWorker,
+        rawPageRefillerWorker=rawPageRefillerWorker,
         kafkaURLWorker=kafkaURLWorker,
         kafkaConsumerWorker=kafkaConsumerWorker,
     )
@@ -222,6 +237,8 @@ async def main() -> None:
         await resourceMonitor.start()
         await postgresURLWorker.start(context)
         await postgresStatusWorker.start(context)
+        await objectStorageWorker.start(context)
+        await rawPageRefillerWorker.start(context)
         await kafkaURLWorker.start(context)
         await kafkaConsumerWorker.start(context)
         await parserWorker.start(context)
@@ -235,6 +252,8 @@ async def main() -> None:
                 logger,
                 stats,
                 postgresURLWorker,
+                objectStorageWorker,
+                rawPageRefillerWorker,
                 kafkaURLWorker,
                 kafkaConsumerWorker,
             )
@@ -277,6 +296,7 @@ async def main() -> None:
                 and kafkaConsumerWorker.inQueue.empty()
                 and postgresURLWorker.inQueue.empty()
                 and postgresStatusWorker.inQueue.empty()
+                and objectStorageWorker.inQueue.empty()
                 and requestWorker.inQueue.empty()
                 and parserWorker.inQueue.empty()
                 and parserWorker.outQueue.empty()
@@ -313,31 +333,46 @@ async def main() -> None:
             enqueueTask.cancel()
             await asyncio.gather(enqueueTask, return_exceptions=True)
 
-        # Read live Kafka backlog, then stop refiller before flushing & closing Postgres pool.
+        # Flush S3 uploads + raw_pages metadata, then read live Kafka backlogs before stopping refillers.
+        await objectStorageWorker.flushPending()
         try:
             kafkaLeft = await kafkaURLWorker.getActiveCount()
         except Exception:
             kafkaLeft = kafkaURLWorker.lastActive
+        try:
+            rawPagesLeft = await rawPageRefillerWorker.getActiveCount()
+        except Exception:
+            rawPagesLeft = rawPageRefillerWorker.lastActive
+        await rawPageRefillerWorker.stop()
         await kafkaURLWorker.stop()
         await postgresURLWorker.flushPending()
         await postgresStatusWorker.flushPending()
 
         dbCounts: dict[str, int] = {}
+        rawCounts: dict[str, int] = {}
         try:
             dbCounts = await postgresURLWorker.getStatusCounts()
+            rawCounts = await objectStorageWorker.getStatusCounts()
         except Exception as error:
             await logger.log(
-                f"Failed to query final Postgres URL counts: {type(error).__name__}: {error}",
+                f"Failed to query final Postgres counts: {type(error).__name__}: {error}",
                 level="WARNING",
                 source="main",
             )
         dbTotal = sum(dbCounts.values())
         breakdown = ", ".join(f"{k}={v:,}" for k, v in sorted(dbCounts.items()))
+        rawTotal = sum(rawCounts.values())
+        rawBreakdown = ", ".join(f"{k}={v:,}" for k, v in sorted(rawCounts.items()))
         storageSummary = (
-            f"Storage: Kafka active={kafkaLeft:,} (topic={config.KAFKA_URLS_TOPIC}) | "
-            f"Postgres urls={dbTotal:,}" + (f" ({breakdown})" if breakdown else "")
+            f"Storage: Kafka urls={kafkaLeft:,} | Kafka raw-pages={rawPagesLeft:,} | "
+            f"S3 uploaded={objectStorageWorker.completed:,} ({objectStorageWorker.bytesUploaded / (1024 * 1024):.1f}MB) | "
+            f"Postgres urls={dbTotal:,}"
+            + (f" ({breakdown})" if breakdown else "")
+            + f" | raw_pages={rawTotal:,}"
+            + (f" ({rawBreakdown})" if rawBreakdown else "")
         )
 
+        await objectStorageWorker.stop()
         await postgresStatusWorker.stop()
         await postgresURLWorker.stop()
 

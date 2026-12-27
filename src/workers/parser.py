@@ -64,6 +64,10 @@ class ParserWorker(Worker):
                     self._executor, _parse, content, url
                 )
                 if self._context is not None:
+                    if self._context.objectStorageWorker is not None:
+                        await self._context.objectStorageWorker.postPage(
+                            url, compressed
+                        )
                     if self._context.postgresURLWorker is not None:
                         for discoveredUrl, _ in extracted:
                             await self._context.postgresURLWorker.postURL(discoveredUrl)

@@ -9,9 +9,11 @@ if TYPE_CHECKING:
     from .frontier.urlFrontier import URLFrontier
     from .workers.kafka import KafkaURLWorker
     from .workers.kafkaConsumer import KafkaURLConsumerWorker
+    from .workers.objectStorage import ObjectStorageWorker
     from .workers.parser import ParserWorker
     from .workers.postgres import PostgresURLWorker
     from .workers.postgresStatus import PostgresStatusWorker
+    from .workers.rawPageRefiller import RawPageRefillerWorker
     from .workers.requester import RequesterWorker
 
 
@@ -24,6 +26,8 @@ class Context:
     parserWorker: ParserWorker | None = None
     postgresURLWorker: PostgresURLWorker | None = None
     postgresStatusWorker: PostgresStatusWorker | None = None
+    objectStorageWorker: ObjectStorageWorker | None = None
+    rawPageRefillerWorker: RawPageRefillerWorker | None = None
     kafkaURLWorker: KafkaURLWorker | None = None
     kafkaConsumerWorker: KafkaURLConsumerWorker | None = None
     frontier: URLFrontier | None = None

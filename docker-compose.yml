@@ -106,9 +106,58 @@ services:
       retries: 10
       start_period: 5s
 
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    container_name: moomle-seaweedfs
+    restart: unless-stopped
+    command:
+      - "server"
+      - "-dir=/data"
+      - "-ip=seaweedfs"
+      - "-master"
+      - "-volume"
+      - "-filer"
+      - "-s3"
+      - "-s3.port=8333"
+    ports:
+      - "${S3_PORT:-8333}:8333"
+      - "9333:9333"
+      - "8888:8888"
+    volumes:
+      - seaweed_data:/data
+    networks:
+      - moomle
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9333/cluster/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  seaweedfs-init:
+    image: chrislusf/seaweedfs:latest
+    container_name: moomle-seaweedfs-init
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        BUCKET="$${S3_BUCKET:-moomle-pages}"
+        echo "Ensuring SeaweedFS S3 bucket '$$BUCKET' exists..."
+        echo "s3.bucket.create -name $$BUCKET" | weed shell -master=seaweedfs:9333 || true
+        echo "s3.configure -user=anonymous -actions=Read,Write,List,Tagging,Admin -buckets=$$BUCKET -apply" | weed shell -master=seaweedfs:9333
+    environment:
+      S3_BUCKET: ${S3_BUCKET:-moomle-pages}
+    networks:
+      - moomle
+
 volumes:
   kafka_data:
   postgres_data:
+  seaweed_data:
 
 networks:
   moomle:
