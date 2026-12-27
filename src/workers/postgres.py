@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
+from collections import OrderedDict
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
@@ -44,6 +45,7 @@ class PostgresURLWorker(Worker):
         flushInterval: float = config.POSTGRES_URL_FLUSH_INTERVAL,
         minPoolSize: int = 1,
         maxPoolSize: int = 4,
+        maxSubmittedKeys: int = config.POSTGRES_SUBMITTED_KEYS_MAX,
     ):
         """Initialize the single-task PostgreSQL URL writer with batch and timer thresholds."""
         super().__init__(concurrency=1)
@@ -52,9 +54,10 @@ class PostgresURLWorker(Worker):
         self._flushInterval = flushInterval
         self._minPoolSize = minPoolSize
         self._maxPoolSize = maxPoolSize
+        self._maxSubmittedKeys = max(0, maxSubmittedKeys)
         self._pool: asyncpg.Pool | None = None
         self._buffer: list[tuple[bytes, str, str, int]] = []
-        self._submittedKeys: set[str] = set()
+        self._submittedKeys: OrderedDict[str, None] = OrderedDict()
 
     @property
     def pool(self) -> asyncpg.Pool | None:
@@ -121,19 +124,34 @@ class PostgresURLWorker(Worker):
                 await self._pool.close()
                 self._pool = None
 
+    def _isSubmitted(self, key: str) -> bool:
+        """Return True if key is in the rolling LRU cache, refreshing its recency on hit."""
+        if key in self._submittedKeys:
+            self._submittedKeys.move_to_end(key)
+            return True
+        return False
+
+    def _recordSubmittedKey(self, key: str) -> None:
+        """Record key in the bounded LRU rolling cache, evicting the oldest entry if over capacity."""
+        if self._maxSubmittedKeys <= 0:
+            return
+        self._submittedKeys[key] = None
+        if len(self._submittedKeys) > self._maxSubmittedKeys:
+            self._submittedKeys.popitem(last=False)
+
     async def postURL(self, url: str, priority: int = 0) -> None:
-        """Deduplicate against frontier.seen and submittedKeys, then queue url for PostgreSQL."""
+        """Deduplicate against frontier.seen and bounded submittedKeys, then queue url for PostgreSQL."""
         frontier = self._context.frontier if self._context is not None else None
         if frontier is not None:
             key = frontier.canonicalKey(url)
-            if key in frontier.seen or key in self._submittedKeys:
+            if key in frontier.seen or self._isSubmitted(key):
                 return
-            self._submittedKeys.add(key)
+            self._recordSubmittedKey(key)
         else:
             key = url.strip()
-            if key in self._submittedKeys:
+            if self._isSubmitted(key):
                 return
-            self._submittedKeys.add(key)
+            self._recordSubmittedKey(key)
 
         row = (_hashKey(key), url, _extractHost(url), priority)
         await self.inQueue.put(row)

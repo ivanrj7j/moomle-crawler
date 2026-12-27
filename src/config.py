@@ -68,6 +68,8 @@ DATABASE_URL = os.getenv(
 POSTGRES_URL_BATCH_SIZE = 2000
 # Maximum seconds to wait after the first buffered URL before flushing a partial batch to Postgres.
 POSTGRES_URL_FLUSH_INTERVAL = 5.0
+# Maximum canonical URL keys cached in memory by PostgresURLWorker to curb RAM growth on long runs.
+POSTGRES_SUBMITTED_KEYS_MAX = 250_000
 # Number of crawled URLs buffered before batch-updating status='crawled' in Postgres.
 POSTGRES_MARK_CRAWLED_BATCH_SIZE = 1000
 # Number of uploaded raw-page metadata rows buffered before batch-inserting into Postgres.
@@ -97,6 +99,8 @@ KAFKA_URLS_TOPIC = "urls-to-crawl"
 KAFKA_TARGET_ACTIVE_URLS = 100_000
 # Maximum number of pending rows claimed from PostgreSQL per refill pass.
 KAFKA_REFILL_BATCH_SIZE = 25_000
+# Multiplier applied to claim size to build a diverse host-interleaving candidate window in Postgres.
+KAFKA_CLAIM_WINDOW_MULTIPLIER = 4
 # Seconds between Kafka backlog checks in the refiller loop.
 KAFKA_REFILL_INTERVAL = 5.0
 # Consumer group ID used by KafkaURLConsumerWorker (and queried by the refiller for lag).

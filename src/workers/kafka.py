@@ -16,17 +16,33 @@ if TYPE_CHECKING:
     from ..context import Context
 
 _CLAIM_SQL = """
-    UPDATE urls
-    SET status = 'queued', queued_at = now()
-    WHERE url_hash IN (
-        SELECT url_hash
+    WITH candidates AS (
+        SELECT url_hash, host, priority, discovered_at
         FROM urls
         WHERE status = 'pending'
         ORDER BY priority ASC, discovered_at ASC
-        LIMIT $1
+        LIMIT $2
         FOR UPDATE SKIP LOCKED
+    ),
+    ranked AS (
+        SELECT url_hash, priority, discovered_at,
+               ROW_NUMBER() OVER (
+                   PARTITION BY host
+                   ORDER BY priority ASC, discovered_at ASC
+               ) AS rn
+        FROM candidates
+    ),
+    picked AS (
+        SELECT url_hash, rn
+        FROM ranked
+        ORDER BY rn ASC, priority ASC, discovered_at ASC
+        LIMIT $1
     )
-    RETURNING url_hash, url, host
+    UPDATE urls AS u
+    SET status = 'queued', queued_at = now()
+    FROM picked AS p
+    WHERE u.url_hash = p.url_hash
+    RETURNING u.url_hash, u.url, u.host, p.rn
 """
 
 _RELEASE_SQL = """
@@ -49,6 +65,7 @@ class KafkaURLWorker(Worker):
         refillInterval: float = config.KAFKA_REFILL_INTERVAL,
         dsn: str = config.DATABASE_URL,
         compressionType: str = "gzip",
+        claimWindowMultiplier: int = config.KAFKA_CLAIM_WINDOW_MULTIPLIER,
     ):
         """Initialize the PostgreSQL-to-Kafka URL refiller."""
         super().__init__(concurrency=1)
@@ -60,6 +77,7 @@ class KafkaURLWorker(Worker):
         self._refillInterval = refillInterval
         self._dsn = dsn
         self._compressionType = compressionType
+        self._claimWindowMultiplier = max(1, claimWindowMultiplier)
 
         self._producer: AIOKafkaProducer | None = None
         self._admin: AIOKafkaAdminClient | None = None
@@ -176,12 +194,16 @@ class KafkaURLWorker(Worker):
             return 0
 
         limit = min(deficit, self._refillBatchSize)
+        candidateLimit = min(max(limit * self._claimWindowMultiplier, 10_000), 100_000)
         t0 = time.perf_counter()
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(_CLAIM_SQL, limit)
+            rows = await conn.fetch(_CLAIM_SQL, limit, candidateLimit)
 
         if not rows:
             return 0
+
+        # Preserve round-robin host interleaving order when publishing to Kafka.
+        rows = sorted(rows, key=lambda r: r["rn"])
 
         count = len(rows)
         try:
