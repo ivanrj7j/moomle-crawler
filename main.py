@@ -158,7 +158,7 @@ async def reportProgress(
 ) -> None:
     """Print/log a compact progress line and optionally push the payload to MoomleTUI."""
     # Keep log writes at reportInterval (2.0s), but refresh TUI more frequently.
-    tuiInterval = 0.5 if tuiApp is not None else reportInterval
+    tuiInterval = 0.7 if tuiApp is not None else reportInterval
     lastLogAt = time.monotonic() - reportInterval
     firstTick = True
     while True:
@@ -528,18 +528,27 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
     )
     if tuiApp is not None:
         if finalSnap is not None:
-            tuiApp.updateMetrics(
-                buildProgressPayload(
-                    finalSnap,
-                    stats,
-                    postgresURLWorker,
-                    postgresStatusWorker,
-                    objectStorageWorker,
-                    rawPageRefillerWorker,
-                    kafkaURLWorker,
-                    kafkaConsumerWorker,
-                )
+            finalPayload = buildProgressPayload(
+                finalSnap,
+                stats,
+                postgresURLWorker,
+                postgresStatusWorker,
+                objectStorageWorker,
+                rawPageRefillerWorker,
+                kafkaURLWorker,
+                kafkaConsumerWorker,
             )
+            netBytesRecv = finalSnap["network"]["bytesRecv"]
+            finalPayload["overall"] = {
+                "parseRate": parseSpeed,
+                "reqRate": downloadSpeed,
+                "recvRateKbps": (
+                    (netBytesRecv / 1024) / totalElapsed if totalElapsed > 0 else 0.0
+                ),
+                "downloadElapsed": downloadElapsed,
+                "totalElapsed": totalElapsed,
+            }
+            tuiApp.updateMetrics(finalPayload)
         tuiApp.setStatus("COMPLETE", "complete")
         tuiApp.addEvent(f"[#ffd000]DONE[/] {parsedLine}")
         tuiApp.addEvent(f"[#ff2800]PIPE[/] {pipelineLine}")

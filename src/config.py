@@ -63,7 +63,7 @@ DATABASE_URL = os.getenv(
     "postgresql://moomle:change_me_local_dev@localhost:5432/moomle",
 )
 # Number of discovered URLs buffered before batch-inserting into Postgres.
-POSTGRES_URL_BATCH_SIZE = 10_000
+POSTGRES_URL_BATCH_SIZE = 2000
 # Maximum seconds to wait after the first buffered URL before flushing a partial batch to Postgres.
 POSTGRES_URL_FLUSH_INTERVAL = 5.0
 # Number of crawled URLs buffered before batch-updating status='crawled' in Postgres.
