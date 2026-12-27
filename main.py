@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import random
+import signal
 import time
 from pathlib import Path
 
@@ -155,6 +156,7 @@ async def reportProgress(
     kafkaURLWorker: KafkaURLWorker | None = None,
     kafkaConsumerWorker: KafkaURLConsumerWorker | None = None,
     tuiApp: MoomleTUI | None = None,
+    target: int | None = targetDownloads,
 ) -> None:
     """Print/log a compact progress line and optionally push the payload to MoomleTUI."""
     # Keep log writes at reportInterval (2.0s), but refresh TUI more frequently.
@@ -199,9 +201,10 @@ async def reportProgress(
                 f"Kafka: in={kafkaConsumerWorker.inQueue.qsize():,} "
                 f"active={kafkaURLWorker.lastActive:,} out={kafkaURLWorker.completed:,} | "
             )
+        targetStr = str(target) if target is not None else "inf"
         line = (
             f"[{snap['elapsedSec']:6.1f}s] "
-            f"Parsed: {stats['parsed']}/{targetDownloads} (q={parseW['inQueue']}, out={parseW['outQueue']}, {parseW['completedRate']:5.1f}/s) | "
+            f"Parsed: {stats['parsed']}/{targetStr} (q={parseW['inQueue']}, out={parseW['outQueue']}, {parseW['completedRate']:5.1f}/s) | "
             f"Reqs: {reqW['completed']} (q={reqW['inQueue']}, {reqW['completedRate']:5.1f}/s) | "
             f"ReqW: {reqW['busyCount']}/{reqW['concurrency']} ({reqW['utilPct']:.0f}%{oldestStr}) | "
             f"ParseW: {parseW['busyCount']}/{parseW['concurrency']} ({parseW['utilPct']:.0f}%, cpu={parseW['cpuPct']:.0f}%) | "
@@ -299,8 +302,32 @@ def formatSnapshotSummary(snap: dict) -> str:
     )
 
 
-async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
-    """Run the full crawler pipeline, optionally pushing live snapshots to MoomleTUI."""
+async def runCrawl(
+    tuiApp: MoomleTUI | None = None,
+    limit: int | None = None,
+) -> None:
+    """Run the full crawler pipeline (infinite when limit is None), optionally inside MoomleTUI."""
+    effectiveTarget = limit
+    targetStr = str(effectiveTarget) if effectiveTarget is not None else "inf"
+    stopEvent = tuiApp.stopEvent if tuiApp is not None else asyncio.Event()
+    prevSigint = None
+    sigintInstalled = False
+    if tuiApp is None:
+        loop = asyncio.get_running_loop()
+
+        def _handleSigint(signum, frame) -> None:
+            if not stopEvent.is_set():
+                loop.call_soon_threadsafe(stopEvent.set)
+                print(
+                    "\nCtrl+C received — stopping crawl and draining in-flight tasks..."
+                )
+            else:
+                raise KeyboardInterrupt
+
+        prevSigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _handleSigint)
+        sigintInstalled = True
+
     logger = Logger()
     parserWorker = ParserWorker(parserConcurrency)
     requestWorker = RequesterWorker(requesterConcurrency)
@@ -359,7 +386,7 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
 
     try:
         await logger.log(
-            f"Crawler starting [{runLabel}] (target={targetDownloads}, seedCandidates={len(seedUrls)}, "
+            f"Crawler starting [{runLabel}] (target={targetStr}, seedCandidates={len(seedUrls)}, "
             f"reqConc={requesterConcurrency}, parseConc={parserConcurrency}, "
             f"maxQ={maxQueuedUrls}, ratio={fastPerPolite}:1, fastWindow={fastWindow}, "
             f"politeDelay={politenessDelay}, cooldown={politenessCooldown})",
@@ -405,6 +432,7 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
                 kafkaURLWorker=kafkaURLWorker,
                 kafkaConsumerWorker=kafkaConsumerWorker,
                 tuiApp=tuiApp,
+                target=effectiveTarget,
             )
         )
         if (
@@ -455,10 +483,14 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
                     "[#ffd000]KAFKA[/] Received jobs from Kafka; skipping seed.txt"
                 )
 
-        # Stop right when stats["parsed"] reaches targetDownloads.
+        # Stop when target is hit (finite mode) or when stopEvent (Ctrl+C) is triggered.
         idleTicks = 0
-        while stats["parsed"] < targetDownloads:
+        while not stopEvent.is_set() and (
+            effectiveTarget is None or stats["parsed"] < effectiveTarget
+        ):
             await asyncio.sleep(0.05)
+            if effectiveTarget is None:
+                continue
             isDry = (
                 frontier.isEmpty()
                 and kafkaConsumerWorker.inQueue.empty()
@@ -479,6 +511,8 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
 
         downloadDoneTime = time.perf_counter()
     finally:
+        if sigintInstalled:
+            signal.signal(signal.SIGINT, prevSigint)
         for task in (dispatchTask, reporterTask, storageTask):
             if task is not None:
                 task.cancel()
@@ -487,10 +521,15 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
             return_exceptions=True,
         )
 
-        drainMsg = (
-            f"Target reached ({stats['parsed']}/{targetDownloads} parsed), "
-            "waiting for in-flight tasks..."
-        )
+        if stopEvent.is_set():
+            drainMsg = f"Stop requested ({stats['parsed']:,} parsed), draining in-flight tasks..."
+        elif effectiveTarget is not None:
+            drainMsg = (
+                f"Target reached ({stats['parsed']}/{effectiveTarget} parsed), "
+                "waiting for in-flight tasks..."
+            )
+        else:
+            drainMsg = f"Pipeline empty ({stats['parsed']:,} parsed), draining in-flight tasks..."
         if tuiApp is not None:
             tuiApp.setStatus("DRAINING", "draining")
             tuiApp.addEvent(f"[#ffd000]DRAIN[/] {drainMsg}")
@@ -572,7 +611,7 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
     parseSpeed = stats["parsed"] / totalElapsed if totalElapsed > 0 else 0.0
 
     parsedLine = (
-        f"Parsed:   {stats['parsed']}/{targetDownloads} in {downloadElapsed:.2f}s "
+        f"Parsed:   {stats['parsed']}/{targetStr} in {downloadElapsed:.2f}s "
         f"({stats['parsed'] / downloadElapsed if downloadElapsed > 0 else 0.0:.2f} pages/sec) | "
         f"Downloads: {requestWorker.completed} ({downloadSpeed:.2f} req/sec)"
     )
@@ -622,17 +661,17 @@ async def runCrawl(tuiApp: MoomleTUI | None = None) -> None:
             print(storageSummary)
 
 
-async def main(tui: bool = True) -> None:
+async def main(tui: bool = True, limit: int | None = None) -> None:
     """Run the crawler inside MoomleTUI (default) or plain console mode when tui=False."""
     if tui:
         app = MoomleTUI(
-            runLabel=runLabel,
-            target=targetDownloads,
-            crawlRunner=runCrawl,
+            runLabel=runLabel if limit is None else f"{runLabel}-lim{limit}",
+            target=limit,
+            crawlRunner=lambda app: runCrawl(tuiApp=app, limit=limit),
         )
         await app.run_async()
     else:
-        await runCrawl()
+        await runCrawl(limit=limit)
 
 
 if __name__ == "__main__":
@@ -642,5 +681,13 @@ if __name__ == "__main__":
         action="store_true",
         help="Disable the interactive terminal console and use plain stdout",
     )
+    cli.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Stop after parsing this many pages (default: infinite until Ctrl+C)",
+    )
     args = cli.parse_args()
-    asyncio.run(main(tui=not args.no_tui))
+    if args.limit is not None and args.limit <= 0:
+        cli.error("--limit must be a positive integer")
+    asyncio.run(main(tui=not args.no_tui, limit=args.limit))

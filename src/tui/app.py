@@ -20,21 +20,23 @@ class MoomleTUI(App):
     BINDINGS = [
         Binding("1", "show_tab('main')", "Main", show=True),
         Binding("2", "show_tab('resources')", "Resources", show=True),
+        Binding("ctrl+c", "stop_crawl", "Stop & Drain", show=True, priority=True),
         Binding("q", "quit_crawl", "Quit", show=True),
     ]
 
     def __init__(
         self,
         runLabel: str,
-        target: int,
+        target: int | None,
         crawlRunner: Callable[[MoomleTUI], Awaitable[None]],
     ):
-        """Initialize the console with run label, parse target, and async crawler runner."""
+        """Initialize the console with run label, optional parse target (None = infinite), and runner."""
         super().__init__()
         self._runLabel = runLabel
         self._target = target
         self._crawlRunner = crawlRunner
         self._crawlTask: asyncio.Task | None = None
+        self.stopEvent = asyncio.Event()
 
         self._badge: Static | None = None
         self._clock: Static | None = None
@@ -82,7 +84,10 @@ class MoomleTUI(App):
             yield Static("", id="bar-spacer")
             self._clock = Static("T+00:00.0", id="elapsed-clock")
             yield self._clock
-            self._targetReadout = Static(f"0 / {self._target:,}", id="target-readout")
+            targetText = (
+                f"0 / {self._target:,}" if self._target is not None else "0 / ∞"
+            )
+            self._targetReadout = Static(targetText, id="target-readout")
             yield self._targetReadout
 
         self._tabs = TabbedContent(initial="main")
@@ -92,20 +97,23 @@ class MoomleTUI(App):
                     with Horizontal(id="progress-strip"):
                         yield Static("CRAWL PROGRESS", id="progress-label")
                         self._progressBar = ProgressBar(
-                            total=max(1, self._target),
+                            total=max(1, self._target)
+                            if self._target is not None
+                            else None,
                             show_eta=False,
                             show_percentage=False,
                             id="progress-bar",
                         )
                         yield self._progressBar
-                        self._progressPct = Static("0.0%", id="progress-pct")
+                        pctText = "0.0%" if self._target is not None else "INF"
+                        self._progressPct = Static(pctText, id="progress-pct")
                         yield self._progressPct
 
                     with Horizontal(classes="kpi-row"):
                         yield self._buildCard(
                             "parsed",
                             "PARSED",
-                            f"0 / {self._target:,}",
+                            targetText,
                             "q=0 | out=0",
                             accent="red",
                         )
@@ -254,12 +262,32 @@ class MoomleTUI(App):
         if self._tabs is not None:
             self._tabs.active = tabId
 
+    def action_stop_crawl(self) -> None:
+        """Request graceful stop & drain on Ctrl+C; exit if the crawl is already finished."""
+        if self._crawlTask is None or self._crawlTask.done():
+            self.exit()
+            return
+        if not self.stopEvent.is_set():
+            self.stopEvent.set()
+            self.setStatus("DRAINING", "draining")
+            self.addEvent(
+                "[#ffd000]STOP[/] Ctrl+C received — stopping crawl and draining in-flight tasks..."
+            )
+        else:
+            self.addEvent(
+                "[#8c7d76]WAIT[/] Drain already in progress; press q to force exit."
+            )
+
     async def action_quit_crawl(self) -> None:
-        """Cancel the running crawl cleanly so finally blocks flush, then exit."""
+        """Drain cleanly if still crawling (or cancel if already draining) and exit."""
         if self._crawlTask is not None and not self._crawlTask.done():
             self.setStatus("DRAINING", "draining")
-            self.addEvent("[#ffd000]STOP[/] Cancellation requested...")
-            self._crawlTask.cancel()
+            if not self.stopEvent.is_set():
+                self.stopEvent.set()
+                self.addEvent("[#ffd000]STOP[/] Draining before exit...")
+            else:
+                self.addEvent("[#ffd000]STOP[/] Force-cancelling remaining drain...")
+                self._crawlTask.cancel()
             await asyncio.gather(self._crawlTask, return_exceptions=True)
         self.exit()
 
@@ -292,19 +320,30 @@ class MoomleTUI(App):
         secs = elapsedSec - (mins * 60)
         if self._clock is not None:
             self._clock.update(f"T+{mins:02d}:{secs:04.1f}")
+        targetDisplay = (
+            f"{parsed:,} / {self._target:,}"
+            if self._target is not None
+            else f"{parsed:,} / ∞"
+        )
         if self._targetReadout is not None:
-            self._targetReadout.update(f"{parsed:,} / {self._target:,}")
+            self._targetReadout.update(targetDisplay)
 
-        pct = min(100.0, (parsed / max(1, self._target)) * 100.0)
-        if self._progressBar is not None:
-            self._progressBar.update(progress=min(parsed, self._target))
-        if self._progressPct is not None:
-            self._progressPct.update(f"{pct:5.1f}%")
+        if self._target is not None:
+            pct = min(100.0, (parsed / max(1, self._target)) * 100.0)
+            if self._progressBar is not None:
+                self._progressBar.update(progress=min(parsed, self._target))
+            if self._progressPct is not None:
+                self._progressPct.update(f"{pct:5.1f}%")
+        else:
+            if overall and self._progressBar is not None:
+                self._progressBar.update(total=max(1, parsed), progress=max(1, parsed))
+            if self._progressPct is not None:
+                self._progressPct.update("DONE" if overall else "INF")
 
         if overall:
             self._updateCard(
                 "parsed",
-                f"{parsed:,} / {self._target:,}",
+                targetDisplay if self._target is not None else f"{parsed:,}",
                 f"in {overall['totalElapsed']:.2f}s total",
             )
             self._updateCard(
@@ -325,7 +364,7 @@ class MoomleTUI(App):
         else:
             self._updateCard(
                 "parsed",
-                f"{parsed:,} / {self._target:,}",
+                targetDisplay,
                 f"q={parseW['inQueue']} | out={parseW['outQueue']}",
             )
             self._updateCard(
