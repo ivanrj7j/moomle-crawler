@@ -14,8 +14,19 @@ from ..parser.urlParser import URLParser
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
-_NOISE_SELECTOR = (
-    "script, style, noscript, svg, iframe, template, nav, footer, header, aside, form"
+_PRE_HEADING_NOISE_SELECTOR = (
+    "script, style, noscript, svg, iframe, template, nav, footer, aside, form, "
+    '[hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"], '
+    '[role="navigation"], [role="contentinfo"], '
+    ".mw-jump-link, .skip-link, .skip-to-content, .sr-only, .visually-hidden, "
+    ".material-icons, .material-symbols-outlined, .material-symbols-rounded, "
+    ".material-symbols-sharp"
+)
+_BODY_ONLY_NOISE_SELECTOR = 'header, [role="banner"]'
+_SKIP_LINK_PREFIX_RE = re.compile(
+    r"^(?:(?:jump|skip)\s+to\s+(?:the\s+)?(?:main\s+)?content|skip\s+(?:to\s+)?navigation)"
+    r"(?:\s*[|·•>»—–-]\s*|\s+)",
+    re.IGNORECASE,
 )
 _HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 
@@ -205,12 +216,16 @@ class PageContentExtractor:
         )
 
     def _extractHeadings(self, tree: LexborHTMLParser) -> dict[str, StringList]:
-        """Collect non-empty h1-h6 heading strings grouped by tag level."""
+        """Collect deduplicated non-empty h1-h6 heading strings grouped by tag level."""
         headings: dict[str, StringList] = {}
         for tag in _HEADING_TAGS:
-            values = [
-                text for node in tree.css(tag) if (text := _cleanText(node.text()))
-            ]
+            seen: set[str] = set()
+            values: list[str] = []
+            for node in tree.css(tag):
+                text = _cleanText(node.text())
+                if text and text not in seen:
+                    seen.add(text)
+                    values.append(text)
             if values:
                 headings[tag] = StringList(values=values)
         return headings
@@ -222,8 +237,9 @@ class PageContentExtractor:
         pageHost: str,
         pageNofollow: bool,
     ) -> list[OutboundLink]:
-        """Extract normalized outbound links with anchor text, rel tokens, and graph flags."""
+        """Extract deduplicated normalized outbound links with anchor text, rel tokens, and graph flags."""
         links: list[OutboundLink] = []
+        seenByUrl: dict[str, OutboundLink] = {}
         for anchor in tree.css("a"):
             href = anchor.attributes.get("href")
             try:
@@ -236,36 +252,55 @@ class PageContentExtractor:
             rawRel = (anchor.attributes.get("rel") or "").lower()
             relTokens = [tok for tok in rawRel.split() if tok]
             nofollow = pageNofollow or "nofollow" in relTokens
+            anchorText = _cleanText(anchor.text())
+
+            existing = seenByUrl.get(resolved)
+            if existing is not None:
+                if not existing.anchorText and anchorText:
+                    existing.anchorText = anchorText
+                if nofollow and not existing.nofollow:
+                    existing.nofollow = True
+                if relTokens:
+                    existingRels = set(existing.rel)
+                    for tok in relTokens:
+                        if tok not in existingRels:
+                            existing.rel.append(tok)
+                            existingRels.add(tok)
+                continue
+
             targetNetloc = urlparse(resolved).netloc.lower().split(":", 1)[0]
             targetHost = groupHost(targetNetloc) if targetNetloc else ""
             isInternal = bool(pageHost and targetHost == pageHost)
-            links.append(
-                OutboundLink(
-                    url=resolved,
-                    anchorText=_cleanText(anchor.text()),
-                    rel=relTokens,
-                    isInternal=isInternal,
-                    nofollow=nofollow,
-                )
+            link = OutboundLink(
+                url=resolved,
+                anchorText=anchorText,
+                rel=relTokens,
+                isInternal=isInternal,
+                nofollow=nofollow,
             )
+            seenByUrl[resolved] = link
+            links.append(link)
         return links
 
-    def _extractBodyAndCounts(
-        self, tree: LexborHTMLParser
-    ) -> tuple[str, int, int, int, int]:
-        """Count structural elements, strip boilerplate nodes, and return clean body text."""
+    def _countStructure(self, tree: LexborHTMLParser) -> tuple[int, int, int, int]:
+        """Count structural elements before noise nodes are decomposed."""
         listCount = len(tree.css("ul, ol"))
         tableCount = len(tree.css("table"))
         codeBlockCount = len(tree.css("pre, code"))
         imageCount = len(tree.css("img"))
+        return listCount, tableCount, codeBlockCount, imageCount
 
-        for node in tree.css(_NOISE_SELECTOR):
+    def _stripNoise(self, tree: LexborHTMLParser, selector: str) -> None:
+        """Remove all nodes matching selector from the Lexbor tree."""
+        for node in tree.css(selector):
             node.decompose()
 
+    def _extractBodyText(self, tree: LexborHTMLParser) -> str:
+        """Extract clean body text after noise removal and strip leading skip-link boilerplate."""
         root = tree.body if tree.body is not None else tree.root
         rawText = root.text(separator=" ", strip=True) if root is not None else ""
         bodyText = _cleanText(rawText)
-        return bodyText, listCount, tableCount, codeBlockCount, imageCount
+        return _SKIP_LINK_PREFIX_RE.sub("", bodyText).strip()
 
     def extract(self, html: str, url: str, urlHash: bytes = b"") -> ExtractedPage:
         """Parse html in a single Lexbor pass and return a Protobuf ExtractedPage message."""
@@ -273,16 +308,21 @@ class PageContentExtractor:
         pageNetloc = urlparse(url).netloc.lower().split(":", 1)[0]
         pageHost = groupHost(pageNetloc) if pageNetloc else ""
 
-        # Extract head, structured data, headings, and links BEFORE decomposing noise nodes.
+        # Extract head, structured data, and deduplicated links BEFORE decomposing noise nodes.
         jsonLd, jsonLdRaw = self._extractJsonLd(tree)
         metadata = self._extractMetadata(tree, jsonLd, url)
-        headings = self._extractHeadings(tree)
         outboundLinks = self._extractOutboundLinks(
             tree, url, pageHost, metadata.nofollow
         )
-        body, listCount, tableCount, codeBlockCount, imageCount = (
-            self._extractBodyAndCounts(tree)
-        )
+        listCount, tableCount, codeBlockCount, imageCount = self._countStructure(tree)
+
+        # Strip non-content/hidden/icon boilerplate before extracting headings so nav/icon
+        # clutter does not pollute them, while keeping <header> until after headings so
+        # pages with <header><h1> keep their primary heading.
+        self._stripNoise(tree, _PRE_HEADING_NOISE_SELECTOR)
+        headings = self._extractHeadings(tree)
+        self._stripNoise(tree, _BODY_ONLY_NOISE_SELECTOR)
+        body = self._extractBodyText(tree)
 
         charCount = len(body)
         wordCount = len(body.split()) if body else 0
