@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package moomle;
+
+message StringList {
+  repeated string values = 1;
+}
+
+message PageMetadata {
+  string title = 1;
+  string description = 2;
+  repeated string metaKeywords = 3;
+  string canonicalUrl = 4;
+  string robots = 5;
+  bool noindex = 6;
+  bool nofollow = 7;
+  string lang = 8;
+  string author = 9;
+  string publishedAt = 10;
+  string modifiedAt = 11;
+  string ogTitle = 12;
+  string ogDescription = 13;
+  string ogType = 14;
+  string ogSiteName = 15;
+  string ogImage = 16;
+}
+
+message OutboundLink {
+  string url = 1;
+  string anchorText = 2;
+  repeated string rel = 3;
+  bool isInternal = 4;
+  bool nofollow = 5;
+}
+
+message ExtractedPage {
+  bytes urlHash = 1;
+  string url = 2;
+  PageMetadata metadata = 3;
+  map<string, StringList> headings = 4;
+  string body = 5;
+  string snippet = 6;
+  uint32 wordCount = 7;
+  uint32 charCount = 8;
+  bytes contentHash = 9;
+  uint64 simhash = 10;
+  float textToHtmlRatio = 11;
+  uint32 listCount = 12;
+  uint32 tableCount = 13;
+  uint32 codeBlockCount = 14;
+  uint32 imageCount = 15;
+  repeated string jsonLd = 16;
+  repeated OutboundLink outboundLinks = 17;
+  // Populated later by the dedicated NLP / vector embedding worker.
+  repeated string keywords = 18;
+}

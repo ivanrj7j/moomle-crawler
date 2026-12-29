@@ -43,6 +43,11 @@ coverage.xml
 .ipynb_checkpoints/
 *.sage.py
 
+# Generated Protobuf code
+*_pb2.py
+*_pb2.pyi
+*_pb2_grpc.py
+
 # =========================
 # Environment & secrets
 # =========================

@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+from selectolax.lexbor import LexborHTMLParser
+
+from ..frontier.hostUtils import groupHost
+from ..models import ExtractedPage, OutboundLink, PageMetadata, StringList
+from ..parser.urlParser import URLParser
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+_NOISE_SELECTOR = (
+    "script, style, noscript, svg, iframe, template, nav, footer, header, aside, form"
+)
+_HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
+
+
+def _cleanText(value: str | None) -> str:
+    """Collapse runs of whitespace and trim ends."""
+    if not value:
+        return ""
+    return _WHITESPACE_RE.sub(" ", value).strip()
+
+
+def _hashUrlBytes(url: str) -> bytes:
+    """Compute a 16-byte BLAKE2b digest for url_hash."""
+    return hashlib.blake2b(url.strip().encode("utf-8"), digest_size=16).digest()
+
+
+def _hashContentBytes(text: str) -> bytes:
+    """Compute a 16-byte BLAKE2b digest of normalized body text for exact deduplication."""
+    return hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
+
+
+def _computeSimhash(text: str) -> int:
+    """Compute a 64-bit token SimHash fingerprint as an unsigned integer."""
+    tokens = _TOKEN_RE.findall(text.lower())
+    if not tokens:
+        return 0
+    weights = [0] * 64
+    for token in tokens:
+        digest = int.from_bytes(
+            hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest(),
+            "big",
+        )
+        for bit in range(64):
+            if digest & (1 << bit):
+                weights[bit] += 1
+            else:
+                weights[bit] -= 1
+    fingerprint = 0
+    for bit, weight in enumerate(weights):
+        if weight > 0:
+            fingerprint |= 1 << bit
+    return fingerprint
+
+
+def _makeSnippet(text: str, maxLen: int = 280) -> str:
+    """Return a clean word-boundary preview snippet capped at maxLen characters."""
+    if len(text) <= maxLen:
+        return text
+    cutoff = text.rfind(" ", 0, maxLen)
+    if cutoff <= 0:
+        cutoff = maxLen
+    return text[:cutoff].rstrip(" ,;:-") + "..."
+
+
+def _extractJsonLdField(items: list[dict[str, Any]], key: str) -> str:
+    """Return the first string-like value for key across top-level JSON-LD objects."""
+    for item in items:
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return _cleanText(value)
+        if key == "author":
+            if isinstance(value, dict) and isinstance(value.get("name"), str):
+                return _cleanText(value["name"])
+            if isinstance(value, list):
+                for entry in value:
+                    if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                        return _cleanText(entry["name"])
+                    if isinstance(entry, str) and entry.strip():
+                        return _cleanText(entry)
+    return ""
+
+
+class PageContentExtractor:
+    """Single-pass Lexbor extractor producing Protobuf ExtractedPage messages without ML/NLP overhead."""
+
+    def __init__(self, urlParser: URLParser | None = None, snippetMaxLen: int = 280):
+        """Initialize the extractor with a reusable URLParser and snippet character cap."""
+        self._urlParser = urlParser if urlParser is not None else URLParser()
+        self._snippetMaxLen = snippetMaxLen
+
+    def _extractJsonLd(
+        self, tree: LexborHTMLParser
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Parse JSON-LD blocks, returning both decoded dicts (for fallback metadata) and raw JSON."""
+        items: list[dict[str, Any]] = []
+        rawBlocks: list[str] = []
+        for node in tree.css('script[type="application/ld+json"]'):
+            raw = node.text(strip=True)
+            if not raw:
+                continue
+            try:
+                parsed = json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(parsed, dict):
+                items.append(parsed)
+                rawBlocks.append(json.dumps(parsed, separators=(",", ":")))
+            elif isinstance(parsed, list):
+                dicts = [entry for entry in parsed if isinstance(entry, dict)]
+                items.extend(dicts)
+                for entry in dicts:
+                    rawBlocks.append(json.dumps(entry, separators=(",", ":")))
+        return items, rawBlocks
+
+    def _extractMetadata(
+        self,
+        tree: LexborHTMLParser,
+        jsonLd: list[dict[str, Any]],
+        pageUrl: str,
+    ) -> PageMetadata:
+        """Extract title, meta tags, robots flags, canonical URL, language, and OpenGraph fields."""
+        titleNode = tree.css_first("title")
+        title = _cleanText(titleNode.text()) if titleNode is not None else ""
+
+        htmlNode = tree.css_first("html")
+        lang = (
+            _cleanText(htmlNode.attributes.get("lang")) if htmlNode is not None else ""
+        )
+
+        canonicalNode = tree.css_first('link[rel="canonical"]')
+        canonicalRaw = (
+            canonicalNode.attributes.get("href") if canonicalNode is not None else None
+        )
+        canonicalUrl = ""
+        if canonicalRaw:
+            try:
+                canonicalUrl = urljoin(pageUrl, canonicalRaw.strip()).split("#", 1)[0]
+            except ValueError:
+                canonicalUrl = ""
+
+        metaByName: dict[str, str] = {}
+        metaByProp: dict[str, str] = {}
+        for node in tree.css("meta"):
+            content = _cleanText(node.attributes.get("content"))
+            if not content:
+                continue
+            name = (node.attributes.get("name") or "").strip().lower()
+            prop = (node.attributes.get("property") or "").strip().lower()
+            if name and name not in metaByName:
+                metaByName[name] = content
+            if prop and prop not in metaByProp:
+                metaByProp[prop] = content
+
+        robots = metaByName.get("robots") or metaByName.get("googlebot") or ""
+        robotTokens = (
+            {tok.strip().lower() for tok in robots.split(",")} if robots else set()
+        )
+        noindex = "noindex" in robotTokens or "none" in robotTokens
+        nofollow = "nofollow" in robotTokens or "none" in robotTokens
+
+        rawKeywords = metaByName.get("keywords", "")
+        metaKeywords = [
+            kw for part in rawKeywords.split(",") if (kw := _cleanText(part))
+        ]
+
+        author = metaByName.get("author") or _extractJsonLdField(jsonLd, "author")
+        publishedAt = (
+            metaByProp.get("article:published_time")
+            or metaByName.get("date")
+            or metaByName.get("publish-date")
+            or _extractJsonLdField(jsonLd, "datePublished")
+        )
+        modifiedAt = (
+            metaByProp.get("article:modified_time")
+            or metaByName.get("last-modified")
+            or _extractJsonLdField(jsonLd, "dateModified")
+        )
+
+        return PageMetadata(
+            title=title or metaByProp.get("og:title", ""),
+            description=metaByName.get("description")
+            or metaByProp.get("og:description", ""),
+            metaKeywords=metaKeywords,
+            canonicalUrl=canonicalUrl,
+            robots=robots,
+            noindex=noindex,
+            nofollow=nofollow,
+            lang=lang,
+            author=author,
+            publishedAt=publishedAt,
+            modifiedAt=modifiedAt,
+            ogTitle=metaByProp.get("og:title", ""),
+            ogDescription=metaByProp.get("og:description", ""),
+            ogType=metaByProp.get("og:type", ""),
+            ogSiteName=metaByProp.get("og:site_name", ""),
+            ogImage=metaByProp.get("og:image", ""),
+        )
+
+    def _extractHeadings(self, tree: LexborHTMLParser) -> dict[str, StringList]:
+        """Collect non-empty h1-h6 heading strings grouped by tag level."""
+        headings: dict[str, StringList] = {}
+        for tag in _HEADING_TAGS:
+            values = [
+                text for node in tree.css(tag) if (text := _cleanText(node.text()))
+            ]
+            if values:
+                headings[tag] = StringList(values=values)
+        return headings
+
+    def _extractOutboundLinks(
+        self,
+        tree: LexborHTMLParser,
+        pageUrl: str,
+        pageHost: str,
+        pageNofollow: bool,
+    ) -> list[OutboundLink]:
+        """Extract normalized outbound links with anchor text, rel tokens, and graph flags."""
+        links: list[OutboundLink] = []
+        for anchor in tree.css("a"):
+            href = anchor.attributes.get("href")
+            try:
+                resolved = self._urlParser.parse(pageUrl, href)
+            except ValueError:
+                continue
+            if resolved is None:
+                continue
+
+            rawRel = (anchor.attributes.get("rel") or "").lower()
+            relTokens = [tok for tok in rawRel.split() if tok]
+            nofollow = pageNofollow or "nofollow" in relTokens
+            targetNetloc = urlparse(resolved).netloc.lower().split(":", 1)[0]
+            targetHost = groupHost(targetNetloc) if targetNetloc else ""
+            isInternal = bool(pageHost and targetHost == pageHost)
+            links.append(
+                OutboundLink(
+                    url=resolved,
+                    anchorText=_cleanText(anchor.text()),
+                    rel=relTokens,
+                    isInternal=isInternal,
+                    nofollow=nofollow,
+                )
+            )
+        return links
+
+    def _extractBodyAndCounts(
+        self, tree: LexborHTMLParser
+    ) -> tuple[str, int, int, int, int]:
+        """Count structural elements, strip boilerplate nodes, and return clean body text."""
+        listCount = len(tree.css("ul, ol"))
+        tableCount = len(tree.css("table"))
+        codeBlockCount = len(tree.css("pre, code"))
+        imageCount = len(tree.css("img"))
+
+        for node in tree.css(_NOISE_SELECTOR):
+            node.decompose()
+
+        root = tree.body if tree.body is not None else tree.root
+        rawText = root.text(separator=" ", strip=True) if root is not None else ""
+        bodyText = _cleanText(rawText)
+        return bodyText, listCount, tableCount, codeBlockCount, imageCount
+
+    def extract(self, html: str, url: str, urlHash: bytes = b"") -> ExtractedPage:
+        """Parse html in a single Lexbor pass and return a Protobuf ExtractedPage message."""
+        tree = LexborHTMLParser(html)
+        pageNetloc = urlparse(url).netloc.lower().split(":", 1)[0]
+        pageHost = groupHost(pageNetloc) if pageNetloc else ""
+
+        # Extract head, structured data, headings, and links BEFORE decomposing noise nodes.
+        jsonLd, jsonLdRaw = self._extractJsonLd(tree)
+        metadata = self._extractMetadata(tree, jsonLd, url)
+        headings = self._extractHeadings(tree)
+        outboundLinks = self._extractOutboundLinks(
+            tree, url, pageHost, metadata.nofollow
+        )
+        body, listCount, tableCount, codeBlockCount, imageCount = (
+            self._extractBodyAndCounts(tree)
+        )
+
+        charCount = len(body)
+        wordCount = len(body.split()) if body else 0
+        htmlLen = max(1, len(html))
+        textToHtmlRatio = round(charCount / htmlLen, 4)
+        snippet = _makeSnippet(body, maxLen=self._snippetMaxLen)
+        contentHash = _hashContentBytes(body) if body else b""
+        simhash = _computeSimhash(body)
+
+        return ExtractedPage(
+            urlHash=urlHash or _hashUrlBytes(url),
+            url=url,
+            metadata=metadata,
+            headings=headings,
+            body=body,
+            snippet=snippet,
+            wordCount=wordCount,
+            charCount=charCount,
+            contentHash=contentHash,
+            simhash=simhash,
+            textToHtmlRatio=textToHtmlRatio,
+            listCount=listCount,
+            tableCount=tableCount,
+            codeBlockCount=codeBlockCount,
+            imageCount=imageCount,
+            jsonLd=jsonLdRaw,
+            outboundLinks=outboundLinks,
+        )
