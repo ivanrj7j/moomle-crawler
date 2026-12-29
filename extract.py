@@ -32,6 +32,8 @@ reportInterval = 2.0
 tuiReportInterval = 0.7
 storagePollInterval = 6.0
 staleQueuedSec = 3600.0
+slowExtractWarnMs = 10_000.0
+binarySniffBytes = 4096
 defaultExtractProcesses = max(1, (os.cpu_count() or 2) // 2)
 defaultExtractConcurrency = max(4, defaultExtractProcesses * 2)
 
@@ -74,6 +76,8 @@ def _extractPageBytes(
     assert _PROCESS_EXTRACTOR is not None
     t0 = time.perf_counter()
     rawHtml = zstd.decompress(compressedHtml)
+    if b"\x00" in rawHtml[:binarySniffBytes]:
+        raise ValueError("Binary payload detected (NUL byte in header)")
     html = rawHtml.decode("utf-8", errors="ignore")
     page = _PROCESS_EXTRACTOR.extract(html, url, urlHash=urlHash)
     protoRaw = page.SerializeToString()
@@ -157,6 +161,8 @@ async def runExtractLoop(
                     urlHashHex, item["url"], protoCompressed, protoRawLen
                 )
             else:
+                if "\x00" in item["html"][:binarySniffBytes]:
+                    raise ValueError("Binary payload detected (NUL byte in header)")
                 extractionMonitor.recordDecompressed(
                     item["size_bytes"],
                     len(item["html"].encode("utf-8", errors="ignore")),
@@ -172,6 +178,12 @@ async def runExtractLoop(
                 extractionMonitor.recordStage("extract", extMs)
                 extractionMonitor.recordPage(page)
                 await extractedStorage.postPage(page)
+            if extMs >= slowExtractWarnMs:
+                await logger.log(
+                    f"Slow extraction ({extMs:.0f}ms) for {item['url']}",
+                    level="WARNING",
+                    source="extractor",
+                )
             stats["extracted"] += 1
         except Exception as error:
             extractionMonitor.recordError("extract")

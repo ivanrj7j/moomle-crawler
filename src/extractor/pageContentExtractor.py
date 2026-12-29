@@ -7,7 +7,7 @@ from collections import Counter
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
-from selectolax.lexbor import LexborHTMLParser
+from selectolax.lexbor import LexborHTMLParser, SelectolaxError
 
 from ..frontier.hostUtils import groupHost
 from ..models import ExtractedPage, OutboundLink, PageMetadata, StringList
@@ -338,9 +338,15 @@ class PageContentExtractor:
         return listCount, tableCount, codeBlockCount, imageCount
 
     def _stripNoise(self, tree: LexborHTMLParser, selector: str) -> None:
-        """Remove all nodes matching selector from the Lexbor tree."""
+        """Remove all nodes matching selector from the Lexbor tree, skipping root nodes."""
+        root = tree.root
         for node in tree.css(selector):
-            node.decompose()
+            if node is root or node.parent is None:
+                continue
+            try:
+                node.decompose()
+            except SelectolaxError:
+                continue
 
     def _extractBodyText(self, tree: LexborHTMLParser) -> str:
         """Extract clean body text after noise removal and strip leading skip-link boilerplate."""

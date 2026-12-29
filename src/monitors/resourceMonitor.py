@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import Counter
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
@@ -26,6 +27,7 @@ class ResourceMonitor:
         context: Context | None = None,
         workers: dict[str, Worker] | None = None,
         loopProbeInterval: float = 0.1,
+        diskPath: str | None = None,
     ):
         """Initialize psutil handles, worker monitors, and baseline delta counters."""
         self._context = context
@@ -36,6 +38,7 @@ class ResourceMonitor:
         self._process = psutil.Process()
         self._coreCount = psutil.cpu_count(logical=True) or 1
         self._loopProbeInterval = loopProbeInterval
+        self._diskPath = diskPath or Path.cwd().anchor or str(Path.cwd())
         self._probeTask: asyncio.Task | None = None
 
         now = time.perf_counter()
@@ -57,6 +60,16 @@ class ResourceMonitor:
         self._startNetRecv = startRecv
         self._prevNetSent = startSent
         self._prevNetRecv = startRecv
+        try:
+            diskIo = psutil.disk_io_counters()
+        except (OSError, RuntimeError):
+            diskIo = None
+        startRead = diskIo.read_bytes if diskIo is not None else 0
+        startWrite = diskIo.write_bytes if diskIo is not None else 0
+        self._startDiskRead = startRead
+        self._startDiskWrite = startWrite
+        self._prevDiskRead = startRead
+        self._prevDiskWrite = startWrite
         self._prevSlotState: dict[str, list[tuple[float, float, int, int]]] = {
             name: [
                 (s.busySec, s.cpuSec, s.completed, s.errors) for s in worker.workerStats
@@ -198,6 +211,52 @@ class ResourceMonitor:
             "recvRateKbps": round(recvRateKbps, 2),
         }
 
+    def _getDiskInfo(self, interval: float) -> dict:
+        """Return disk space usage for diskPath and system-wide disk read/write rates."""
+        gb = 1024 * 1024 * 1024
+        try:
+            usage = psutil.disk_usage(self._diskPath)
+            totalGb = usage.total / gb
+            usedGb = usage.used / gb
+            freeGb = usage.free / gb
+            usedPct = usage.percent
+        except (OSError, RuntimeError):
+            totalGb = 0.0
+            usedGb = 0.0
+            freeGb = 0.0
+            usedPct = 0.0
+
+        try:
+            diskIo = psutil.disk_io_counters()
+        except (OSError, RuntimeError):
+            diskIo = None
+        bytesRead = diskIo.read_bytes if diskIo is not None else 0
+        bytesWritten = diskIo.write_bytes if diskIo is not None else 0
+        readRateMbps = (
+            max(0, bytesRead - self._prevDiskRead) / _MB / interval
+            if interval > 0
+            else 0.0
+        )
+        writeRateMbps = (
+            max(0, bytesWritten - self._prevDiskWrite) / _MB / interval
+            if interval > 0
+            else 0.0
+        )
+        self._prevDiskRead = bytesRead
+        self._prevDiskWrite = bytesWritten
+
+        return {
+            "path": self._diskPath,
+            "totalGb": round(totalGb, 2),
+            "usedGb": round(usedGb, 2),
+            "freeGb": round(freeGb, 2),
+            "usedPct": round(usedPct, 1),
+            "bytesRead": max(0, bytesRead - self._startDiskRead),
+            "bytesWritten": max(0, bytesWritten - self._startDiskWrite),
+            "readRateMbps": round(readRateMbps, 2),
+            "writeRateMbps": round(writeRateMbps, 2),
+        }
+
     def _getWorkerPoolInfo(
         self,
         name: str,
@@ -333,6 +392,7 @@ class ResourceMonitor:
             "memory": self._getMemoryInfo(),
             "eventLoop": self._getEventLoopInfo(interval),
             "network": self._getNetworkInfo(interval),
+            "disk": self._getDiskInfo(interval),
             "workers": {
                 name: self._getWorkerPoolInfo(name, worker, interval, now)
                 for name, worker in self._workers.items()

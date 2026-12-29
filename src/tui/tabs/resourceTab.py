@@ -85,10 +85,11 @@ class ResourceTab(Horizontal):
                 yield self._netGraph
                 self._diskGraph = BrailleGraph(
                     "DISK",
-                    primaryColor="#ffd000",
+                    primaryColor="#ff2800",
+                    secondaryColor="#ffd000",
+                    fillPrimary=False,
                     accent="yellow",
-                    emptyText="NO DATA",
-                    footerText="disk telemetry not enabled",
+                    footerText="[#ff2800]━[/] read  [#ffd000]━[/] write (MB/s)  |  auto-scaled",
                 )
                 yield self._diskGraph
 
@@ -158,7 +159,21 @@ class ResourceTab(Horizontal):
             )
 
         if self._diskGraph is not None:
-            self._diskGraph.setReadout("[#8c7d76]--[/]")
+            disk = snap.get("disk")
+            if disk:
+                readMbps = disk["readRateMbps"]
+                writeMbps = disk["writeRateMbps"]
+                self._diskGraph.push(
+                    readMbps,
+                    f"[#ff2800]{readMbps:.1f}[/] R  [#ffd000]{writeMbps:.1f}[/] W MB/s",
+                    footerText=(
+                        f"[#ff2800]━[/] R  [#ffd000]━[/] W (MB/s)  |  "
+                        f"{disk['path']} {disk['usedGb']:.0f}/{disk['totalGb']:.0f} GB ({disk['usedPct']:.0f}%)"
+                    ),
+                    secondaryValue=writeMbps,
+                )
+            else:
+                self._diskGraph.setReadout("[#8c7d76]--[/]")
 
     def _setS3Line(self, key: str, text: str) -> None:
         """Create or update a line inside the SEAWEEDFS side panel."""
