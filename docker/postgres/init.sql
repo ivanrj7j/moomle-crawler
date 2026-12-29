@@ -32,3 +32,17 @@ CREATE TABLE IF NOT EXISTS raw_pages (
 CREATE INDEX IF NOT EXISTS idx_raw_pages_stored_dispatch
     ON raw_pages (fetched_at)
     WHERE status = 'stored';
+
+-- Computed AuthorityRank/PageRank scores synced from DuckDB batch runs.
+CREATE TABLE IF NOT EXISTS authority_ranks (
+    authority_key     TEXT PRIMARY KEY,
+    rank_score        DOUBLE PRECISION NOT NULL,
+    log_score         REAL NOT NULL,
+    in_degree         INTEGER NOT NULL DEFAULT 0,
+    out_degree        INTEGER NOT NULL DEFAULT 0,
+    dofollow_in_links BIGINT NOT NULL DEFAULT 0,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_authority_ranks_score
+    ON authority_ranks (rank_score DESC);
