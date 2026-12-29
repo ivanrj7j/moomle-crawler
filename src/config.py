@@ -132,6 +132,16 @@ RAW_PAGE_DECOMPRESS_CONCURRENCY = 48
 # Bounded in-memory queue size for pointers/decompressed HTML (~300 KB/page avg uncompressed).
 RAW_PAGE_DECOMPRESS_BUFFER_SIZE = 256
 
+# --- PageRank ---
+# Concurrent SeaweedFS fetch + decode tasks when reading moomle-parsed documents.
+PAGERANK_FETCH_CONCURRENCY = 48
+# Bounded in-memory queue depth for fetched Protobuf documents and edge writer input.
+PAGERANK_BUFFER_SIZE = 512
+# Local directory for intermediate zstd-compressed Parquet edge shards.
+PAGERANK_EDGES_DIR = "data/pagerank/edges"
+# Local Parquet snapshot path for computed AuthorityRank/PageRank scores.
+PAGERANK_RANKS_PATH = "data/pagerank/ranks.parquet"
+
 # --- Logging ---
 # Directory where buffered log files are written.
 LOG_DIR = "logs"
