@@ -1,8 +1,9 @@
 import argparse
 import asyncio
+import os
 import signal
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 
 import asyncpg
 
@@ -10,6 +11,7 @@ import src.config as config
 from src.context import Context
 from src.extractor import PageContentExtractor
 from src.logger import Logger
+from src.models import ExtractedPage
 from src.monitors import (
     ExtractionMonitor,
     KafkaMonitor,
@@ -28,6 +30,8 @@ from src.workers import (
 reportInterval = 2.0
 storagePollInterval = 6.0
 staleQueuedSec = 3600.0
+defaultExtractProcesses = max(1, (os.cpu_count() or 2) // 2)
+defaultExtractConcurrency = max(4, defaultExtractProcesses * 2)
 
 _REQUEUE_STALE_SQL = """
     UPDATE raw_pages
@@ -35,6 +39,15 @@ _REQUEUE_STALE_SQL = """
     WHERE status = 'queued'
       AND queued_at < now() - make_interval(secs => $1::double precision)
 """
+
+
+_PROCESS_EXTRACTOR: PageContentExtractor | None = None
+
+
+def _initExtractWorker() -> None:
+    """Initialize one reusable PageContentExtractor per worker process."""
+    global _PROCESS_EXTRACTOR
+    _PROCESS_EXTRACTOR = PageContentExtractor()
 
 
 def _extractPage(
@@ -49,6 +62,18 @@ def _extractPage(
     return page, (time.perf_counter() - t0) * 1000.0
 
 
+def _extractPageBytes(
+    html: str,
+    url: str,
+    urlHash: bytes,
+) -> tuple[bytes, float]:
+    """Run extraction inside a worker process and return (serializedProto, elapsedMs)."""
+    assert _PROCESS_EXTRACTOR is not None
+    t0 = time.perf_counter()
+    page = _PROCESS_EXTRACTOR.extract(html, url, urlHash=urlHash)
+    return page.SerializeToString(), (time.perf_counter() - t0) * 1000.0
+
+
 def _fmtMb(numBytes: int) -> str:
     """Format bytes as MB with one decimal place."""
     return f"{numBytes / (1024 * 1024):.1f}MB"
@@ -58,12 +83,13 @@ async def runExtractLoop(
     decompressor: RawPageDecompressorWorker,
     extractedStorage: ExtractedStorageWorker,
     extractor: PageContentExtractor,
-    executor: ThreadPoolExecutor,
+    executor: Executor,
     extractionMonitor: ExtractionMonitor,
     stats: dict[str, int],
     stopEvent: asyncio.Event,
     limit: int | None,
     logger: Logger,
+    useProcesses: bool = False,
 ) -> None:
     """Pull decompressed HTML from decompressor, extract Protobuf pages, and enqueue to S3."""
     loop = asyncio.get_running_loop()
@@ -79,14 +105,24 @@ async def runExtractLoop(
         urlHashHex = item.get("url_hash", "")
         urlHashBytes = bytes.fromhex(urlHashHex) if urlHashHex else b""
         try:
-            page, extMs = await loop.run_in_executor(
-                executor,
-                _extractPage,
-                extractor,
-                item["html"],
-                item["url"],
-                urlHashBytes,
-            )
+            if useProcesses:
+                rawBytes, extMs = await loop.run_in_executor(
+                    executor,
+                    _extractPageBytes,
+                    item["html"],
+                    item["url"],
+                    urlHashBytes,
+                )
+                page = ExtractedPage.FromString(rawBytes)
+            else:
+                page, extMs = await loop.run_in_executor(
+                    executor,
+                    _extractPage,
+                    extractor,
+                    item["html"],
+                    item["url"],
+                    urlHashBytes,
+                )
             extractionMonitor.recordStage("extract", extMs)
             extractionMonitor.recordPage(page)
             await extractedStorage.postPage(page)
@@ -207,11 +243,12 @@ async def reportProgress(
 async def runExtraction(
     limit: int | None = None,
     requeueStale: bool = False,
-    extractConcurrency: int = 8,
+    extractConcurrency: int = defaultExtractConcurrency,
     decompressConcurrency: int = config.RAW_PAGE_DECOMPRESS_CONCURRENCY,
     uploadConcurrency: int = config.S3_PARSED_UPLOAD_CONCURRENCY,
     deleteConcurrency: int = config.S3_DELETE_CONCURRENCY,
     keepRaw: bool = False,
+    processes: int = defaultExtractProcesses,
 ) -> None:
     """Run the standalone raw-pages extraction pipeline until limit or Ctrl+C."""
     stopEvent = asyncio.Event()
@@ -245,10 +282,18 @@ async def runExtraction(
         onUpdated=objectDeleter.deleteKeys if objectDeleter is not None else None,
     )
     extractor = PageContentExtractor()
-    executor = ThreadPoolExecutor(
-        max_workers=extractConcurrency,
-        thread_name_prefix="moomle-extract",
-    )
+    useProcesses = processes > 0
+    executor: Executor
+    if useProcesses:
+        executor = ProcessPoolExecutor(
+            max_workers=processes,
+            initializer=_initExtractWorker,
+        )
+    else:
+        executor = ThreadPoolExecutor(
+            max_workers=extractConcurrency,
+            thread_name_prefix="moomle-extract",
+        )
 
     monitoredWorkers = {"decompress": decompressor, "upload": extractedStorage}
     if objectDeleter is not None:
@@ -293,8 +338,8 @@ async def runExtraction(
         targetStr = str(limit) if limit is not None else "inf"
         await logger.log(
             f"Extraction starting (limit={targetStr}, extractConc={extractConcurrency}, "
-            f"decompressConc={decompressConcurrency}, uploadConc={uploadConcurrency}, "
-            f"deleteConc={0 if keepRaw else deleteConcurrency}, keepRaw={keepRaw})",
+            f"processes={processes}, decompressConc={decompressConcurrency}, "
+            f"uploadConc={uploadConcurrency}, deleteConc={0 if keepRaw else deleteConcurrency}, keepRaw={keepRaw})",
             source="extract",
         )
 
@@ -326,6 +371,7 @@ async def runExtraction(
                     stopEvent,
                     limit,
                     logger,
+                    useProcesses=useProcesses,
                 )
             )
             for _ in range(extractConcurrency)
@@ -465,8 +511,8 @@ def main() -> None:
     cli.add_argument(
         "--extract-conc",
         type=int,
-        default=8,
-        help="Concurrent PageContentExtractor tasks/threads (default: 8)",
+        default=defaultExtractConcurrency,
+        help=f"Concurrent PageContentExtractor tasks in flight (default: {defaultExtractConcurrency})",
     )
     cli.add_argument(
         "--decompress-conc",
@@ -491,6 +537,12 @@ def main() -> None:
         action="store_true",
         help="Keep raw HTML blobs in moomle-pages after marking rows processed",
     )
+    cli.add_argument(
+        "--processes",
+        type=int,
+        default=defaultExtractProcesses,
+        help=f"ProcessPoolExecutor worker processes for extraction (0 = ThreadPoolExecutor, default: {defaultExtractProcesses})",
+    )
     args = cli.parse_args()
     if args.limit is not None and args.limit <= 0:
         cli.error("--limit must be a positive integer")
@@ -501,6 +553,8 @@ def main() -> None:
         or args.delete_conc <= 0
     ):
         cli.error("Concurrency values must be positive integers")
+    if args.processes < 0:
+        cli.error("--processes must be >= 0")
 
     asyncio.run(
         runExtraction(
@@ -511,6 +565,7 @@ def main() -> None:
             uploadConcurrency=args.upload_conc,
             deleteConcurrency=args.delete_conc,
             keepRaw=args.keep_raw,
+            processes=args.processes,
         )
     )
 

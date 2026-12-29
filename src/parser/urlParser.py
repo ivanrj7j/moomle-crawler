@@ -143,6 +143,10 @@ class URLParser:
 
     def _isAbsolute(self, url: str) -> bool:
         """Return True if the URL has both a scheme and a netloc."""
+        if url.startswith("https://"):
+            return len(url) > 8
+        if url.startswith("http://"):
+            return len(url) > 7
         parsed = urlparse(url)
         return bool(parsed.scheme and parsed.netloc)
 

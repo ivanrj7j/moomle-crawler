@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -62,25 +63,46 @@ def _hashContentBytes(text: str) -> bytes:
 
 
 def _computeSimhash(text: str) -> int:
-    """Compute a 64-bit token SimHash fingerprint as an unsigned integer."""
+    """Compute a 64-bit token SimHash fingerprint via token frequency and byte histograms."""
     tokens = _TOKEN_RE.findall(text.lower())
     if not tokens:
         return 0
-    weights = [0] * 64
-    for token in tokens:
-        digest = int.from_bytes(
-            hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest(),
-            "big",
-        )
-        for bit in range(64):
-            if digest & (1 << bit):
-                weights[bit] += 1
-            else:
-                weights[bit] -= 1
+    counts = Counter(tokens)
+    b0 = [0] * 256
+    b1 = [0] * 256
+    b2 = [0] * 256
+    b3 = [0] * 256
+    b4 = [0] * 256
+    b5 = [0] * 256
+    b6 = [0] * 256
+    b7 = [0] * 256
+    total = 0
+    blake2b = hashlib.blake2b
+    for token, count in counts.items():
+        total += count
+        digest = blake2b(token.encode("utf-8"), digest_size=8).digest()
+        b0[digest[0]] += count
+        b1[digest[1]] += count
+        b2[digest[2]] += count
+        b3[digest[3]] += count
+        b4[digest[4]] += count
+        b5[digest[5]] += count
+        b6[digest[6]] += count
+        b7[digest[7]] += count
+
+    half = total / 2.0
     fingerprint = 0
-    for bit, weight in enumerate(weights):
-        if weight > 0:
-            fingerprint |= 1 << bit
+    # Big-endian byte digest[7] holds bits 0..7, ..., digest[0] holds bits 56..63.
+    for byteIdx, hist in enumerate((b7, b6, b5, b4, b3, b2, b1, b0)):
+        baseBit = byteIdx * 8
+        for subBit in range(8):
+            mask = 1 << subBit
+            ones = 0
+            for val in range(256):
+                if val & mask:
+                    ones += hist[val]
+            if ones > half:
+                fingerprint |= 1 << (baseBit + subBit)
     return fingerprint
 
 
@@ -255,10 +277,12 @@ class PageContentExtractor:
         """Extract deduplicated normalized outbound links with anchor text, rel tokens, and graph flags."""
         links: list[OutboundLink] = []
         seenByUrl: dict[str, OutboundLink] = {}
+        internalCache: dict[str, bool] = {}
+        parseUrl = self._urlParser.parse
         for anchor in tree.css("a"):
             href = anchor.attributes.get("href")
             try:
-                resolved = self._urlParser.parse(pageUrl, href)
+                resolved = parseUrl(pageUrl, href)
             except ValueError:
                 continue
             if resolved is None:
@@ -283,9 +307,17 @@ class PageContentExtractor:
                             existingRels.add(tok)
                 continue
 
-            targetNetloc = urlparse(resolved).netloc.lower().split(":", 1)[0]
-            targetHost = groupHost(targetNetloc) if targetNetloc else ""
-            isInternal = bool(pageHost and targetHost == pageHost)
+            _, sep, rest = resolved.partition("://")
+            if sep:
+                netlocPart = rest.split("/", 1)[0].split("?", 1)[0]
+                targetNetloc = netlocPart.lower().split(":", 1)[0]
+            else:
+                targetNetloc = ""
+            isInternal = internalCache.get(targetNetloc)
+            if isInternal is None:
+                targetHost = groupHost(targetNetloc) if targetNetloc else ""
+                isInternal = bool(pageHost and targetHost == pageHost)
+                internalCache[targetNetloc] = isInternal
             link = OutboundLink(
                 url=resolved,
                 anchorText=anchorText,

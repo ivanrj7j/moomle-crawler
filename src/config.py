@@ -92,9 +92,9 @@ S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "")
 # Number of concurrent async S3 upload tasks in ObjectStorageWorker.
 S3_UPLOAD_CONCURRENCY = 16
 # Number of concurrent serialize/compress/upload tasks in ExtractedStorageWorker.
-S3_PARSED_UPLOAD_CONCURRENCY = 16
+S3_PARSED_UPLOAD_CONCURRENCY = 24
 # Number of concurrent async S3 delete tasks in ObjectDeleterWorker.
-S3_DELETE_CONCURRENCY = 16
+S3_DELETE_CONCURRENCY = 24
 
 # --- Apache Kafka ---
 # Comma-separated broker addresses (overridable via environment variable).
@@ -128,7 +128,7 @@ KAFKA_RAW_PAGES_REFILL_BATCH_SIZE = 2_500
 # Seconds between raw-pages Kafka backlog checks.
 KAFKA_RAW_PAGES_REFILL_INTERVAL = 5.0
 # Concurrent SeaweedFS fetch + zstd decompress tasks in RawPageDecompressorWorker.
-RAW_PAGE_DECOMPRESS_CONCURRENCY = 16
+RAW_PAGE_DECOMPRESS_CONCURRENCY = 48
 # Bounded in-memory queue size for pointers/decompressed HTML (~300 KB/page avg uncompressed).
 RAW_PAGE_DECOMPRESS_BUFFER_SIZE = 256
 
