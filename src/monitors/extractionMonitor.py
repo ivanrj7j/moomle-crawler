@@ -13,9 +13,14 @@ _ERROR_STAGES = ("s3Get", "decompress", "extract", "s3Put", "invalidPointer")
 class ExtractionMonitor:
     """In-process telemetry for extraction stage timings, byte ratios, quality, and errors."""
 
-    def __init__(self, thinRatioThreshold: float = 0.05):
+    def __init__(
+        self,
+        thinRatioThreshold: float = 0.01,
+        thinWordThreshold: int = 50,
+    ):
         """Initialize cumulative counters with zero background I/O or print overhead."""
         self._thinRatioThreshold = thinRatioThreshold
+        self._thinWordThreshold = thinWordThreshold
         self._startTime = time.perf_counter()
 
         self._stageCount: dict[str, int] = dict.fromkeys(_STAGES, 0)
@@ -72,7 +77,10 @@ class ExtractionMonitor:
             self._nofollow += 1
         if page.wordCount == 0:
             self._emptyBody += 1
-        if page.textToHtmlRatio < self._thinRatioThreshold:
+        if page.wordCount > 0 and (
+            page.wordCount < self._thinWordThreshold
+            or page.textToHtmlRatio < self._thinRatioThreshold
+        ):
             self._thinPages += 1
         if page.jsonLd:
             self._jsonLdPages += 1

@@ -31,6 +31,19 @@ _SKIP_LINK_PREFIX_RE = re.compile(
 _HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 
 
+def _isSiteHeaderHeading(node: Any) -> bool:
+    """Return True if node sits inside a site <header> outside <main>/<article>."""
+    parent = node.parent
+    while parent is not None:
+        tag = parent.tag
+        if tag in ("main", "article"):
+            return False
+        if tag == "header":
+            return True
+        parent = parent.parent
+    return False
+
+
 def _cleanText(value: str | None) -> str:
     """Collapse runs of whitespace and trim ends."""
     if not value:
@@ -222,6 +235,8 @@ class PageContentExtractor:
             seen: set[str] = set()
             values: list[str] = []
             for node in tree.css(tag):
+                if tag != "h1" and _isSiteHeaderHeading(node):
+                    continue
                 text = _cleanText(node.text())
                 if text and text not in seen:
                     seen.add(text)
