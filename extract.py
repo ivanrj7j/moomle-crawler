@@ -21,21 +21,13 @@ from src.workers import (
     ExtractedStorageWorker,
     KafkaWorker,
     ObjectDeleterWorker,
+    PostgresStatusWorker,
     RawPageDecompressorWorker,
 )
 
 reportInterval = 2.0
 storagePollInterval = 6.0
-processedBatchSize = config.RAW_PAGE_META_BATCH_SIZE
-processedFlushInterval = config.RAW_PAGE_META_FLUSH_INTERVAL
 staleQueuedSec = 3600.0
-
-_MARK_PROCESSED_SQL = """
-    UPDATE raw_pages
-    SET status = 'processed', processed_at = now()
-    WHERE url_hash = ANY($1::bytea[])
-    RETURNING blob_key
-"""
 
 _REQUEUE_STALE_SQL = """
     UPDATE raw_pages
@@ -108,107 +100,21 @@ async def runExtractLoop(
             )
 
 
-async def _flushProcessed(
-    pool: asyncpg.Pool,
-    batch: list[bytes],
-    stats: dict[str, int],
-    logger: Logger,
-    reason: str,
-    objectDeleter: ObjectDeleterWorker | None = None,
-) -> None:
-    """Batch-mark extracted raw_pages rows as status='processed' and enqueue raw blobs for deletion."""
-    if not batch:
-        return
-    t0 = time.perf_counter()
-    try:
-        async with pool.acquire() as conn:
-            rows = await conn.fetch(_MARK_PROCESSED_SQL, batch)
-        updated = len(rows)
-        stats["markedProcessed"] += updated
-        if objectDeleter is not None and rows:
-            blobKeys = [row["blob_key"] for row in rows if row["blob_key"]]
-            await objectDeleter.deleteKeys(blobKeys)
-        elapsedMs = (time.perf_counter() - t0) * 1000.0
-        await logger.log(
-            f"Marked {len(batch):,} raw_pages rows processed in {elapsedMs:.0f}ms "
-            f"(reason={reason}, updated={updated:,}, total={stats['markedProcessed']:,})",
-            source="raw-status",
-        )
-    except Exception as error:
-        await logger.log(
-            f"Failed to mark {len(batch):,} raw_pages rows processed (reason={reason}): "
-            f"{type(error).__name__}: {error}",
-            level="ERROR",
-            source="raw-status",
-        )
-
-
 async def runMarkProcessedLoop(
     extractedStorage: ExtractedStorageWorker,
-    pool: asyncpg.Pool,
+    rawStatusWorker: PostgresStatusWorker,
     extractionMonitor: ExtractionMonitor,
     stats: dict[str, int],
-    logger: Logger,
-    objectDeleter: ObjectDeleterWorker | None = None,
 ) -> None:
-    """Drain uploaded ExtractedStorageWorker pointers, mark raw_pages processed, and delete raw blobs."""
-    buffer: list[bytes] = []
-    lastFlush = time.monotonic()
+    """Drain uploaded ExtractedStorageWorker pointers and forward hashes to PostgresStatusWorker."""
     try:
         while True:
-            if not buffer:
-                pointer = await extractedStorage.outQueue.get()
-                lastFlush = time.monotonic()
-            else:
-                remaining = processedFlushInterval - (time.monotonic() - lastFlush)
-                if remaining <= 0:
-                    batch = buffer
-                    buffer = []
-                    await _flushProcessed(
-                        pool,
-                        batch,
-                        stats,
-                        logger,
-                        reason="timer",
-                        objectDeleter=objectDeleter,
-                    )
-                    lastFlush = time.monotonic()
-                    continue
-                try:
-                    pointer = await asyncio.wait_for(
-                        extractedStorage.outQueue.get(), timeout=remaining
-                    )
-                except TimeoutError:
-                    batch = buffer
-                    buffer = []
-                    await _flushProcessed(
-                        pool,
-                        batch,
-                        stats,
-                        logger,
-                        reason="timer",
-                        objectDeleter=objectDeleter,
-                    )
-                    lastFlush = time.monotonic()
-                    continue
-
+            pointer = await extractedStorage.outQueue.get()
             extractedStorage.outQueue.task_done()
             extractionMonitor.recordUploaded(pointer["rawBytes"], pointer["sizeBytes"])
             stats["uploaded"] += 1
             if pointer.get("urlHash"):
-                buffer.append(bytes.fromhex(pointer["urlHash"]))
-            if len(buffer) >= processedBatchSize:
-                batch = buffer
-                buffer = []
-                await _flushProcessed(
-                    pool,
-                    batch,
-                    stats,
-                    logger,
-                    reason="batch",
-                    objectDeleter=objectDeleter,
-                )
-                lastFlush = time.monotonic()
+                await rawStatusWorker.markExtracted(pointer["urlHash"])
     finally:
         # Drain any remaining items already sitting in outQueue before exiting.
         while True:
@@ -220,16 +126,7 @@ async def runMarkProcessedLoop(
             extractionMonitor.recordUploaded(pointer["rawBytes"], pointer["sizeBytes"])
             stats["uploaded"] += 1
             if pointer.get("urlHash"):
-                buffer.append(bytes.fromhex(pointer["urlHash"]))
-        if buffer:
-            await _flushProcessed(
-                pool,
-                buffer,
-                stats,
-                logger,
-                reason="shutdown",
-                objectDeleter=objectDeleter,
-            )
+                await rawStatusWorker.markExtracted(pointer["urlHash"])
 
 
 async def pollExternalMonitors(
@@ -342,6 +239,11 @@ async def runExtraction(
     objectDeleter = (
         None if keepRaw else ObjectDeleterWorker(concurrency=deleteConcurrency)
     )
+    rawStatusWorker = PostgresStatusWorker(
+        mode="extracted",
+        pool=pool,
+        onUpdated=objectDeleter.deleteKeys if objectDeleter is not None else None,
+    )
     extractor = PageContentExtractor()
     executor = ThreadPoolExecutor(
         max_workers=extractConcurrency,
@@ -360,7 +262,7 @@ async def runExtraction(
     seaweedMonitor = SeaweedMonitor()
     kafkaMonitor = KafkaMonitor()
 
-    stats = {"extracted": 0, "uploaded": 0, "markedProcessed": 0}
+    stats = {"extracted": 0, "uploaded": 0}
     externalCache: dict = {}
     startTime = time.perf_counter()
 
@@ -404,6 +306,7 @@ async def runExtraction(
         await refiller.start(context)
         await decompressor.start(context)
         await extractedStorage.start(context)
+        await rawStatusWorker.start(context)
         if objectDeleter is not None:
             await objectDeleter.start(context)
 
@@ -430,11 +333,9 @@ async def runExtraction(
         markTask = asyncio.create_task(
             runMarkProcessedLoop(
                 extractedStorage,
-                pool,
+                rawStatusWorker,
                 extractionMonitor,
                 stats,
-                logger,
-                objectDeleter=objectDeleter,
             )
         )
         extPollTask = asyncio.create_task(
@@ -477,7 +378,8 @@ async def runExtraction(
         if markTask is not None:
             markTask.cancel()
             await asyncio.gather(markTask, return_exceptions=True)
-        # Drain deletions only after markTask flushes its final shutdown batch.
+        # Flush status updates before stopping deleter so returned blob_keys are drained.
+        await rawStatusWorker.stop()
         if objectDeleter is not None:
             await objectDeleter.stop()
         await refiller.stop()
@@ -512,7 +414,7 @@ async def runExtraction(
         summaryLine = (
             f"Extracted: {stats['extracted']:,}/{str(limit) if limit is not None else 'inf'} "
             f"in {elapsed:.2f}s ({stats['extracted'] / elapsed if elapsed > 0 else 0.0:.2f} pages/sec) | "
-            f"Uploaded: {stats['uploaded']:,} | Marked processed: {stats['markedProcessed']:,}"
+            f"Uploaded: {stats['uploaded']:,} | Marked processed: {rawStatusWorker.completed:,}"
             f"{deletedSummary}"
         )
         bytesLine = (
