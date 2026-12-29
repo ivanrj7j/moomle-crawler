@@ -121,6 +121,10 @@ KAFKA_RAW_PAGES_TARGET_ACTIVE = 5_000
 KAFKA_RAW_PAGES_REFILL_BATCH_SIZE = 2_500
 # Seconds between raw-pages Kafka backlog checks.
 KAFKA_RAW_PAGES_REFILL_INTERVAL = 5.0
+# Concurrent SeaweedFS fetch + zstd decompress tasks in RawPageDecompressorWorker.
+RAW_PAGE_DECOMPRESS_CONCURRENCY = 16
+# Bounded in-memory queue size for pointers/decompressed HTML (~300 KB/page avg uncompressed).
+RAW_PAGE_DECOMPRESS_BUFFER_SIZE = 256
 
 # --- Logging ---
 # Directory where buffered log files are written.
