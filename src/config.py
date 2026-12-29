@@ -93,6 +93,8 @@ S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "")
 S3_UPLOAD_CONCURRENCY = 16
 # Number of concurrent serialize/compress/upload tasks in ExtractedStorageWorker.
 S3_PARSED_UPLOAD_CONCURRENCY = 16
+# Number of concurrent async S3 delete tasks in ObjectDeleterWorker.
+S3_DELETE_CONCURRENCY = 16
 
 # --- Apache Kafka ---
 # Comma-separated broker addresses (overridable via environment variable).

@@ -20,6 +20,7 @@ from src.monitors import (
 from src.workers import (
     ExtractedStorageWorker,
     KafkaWorker,
+    ObjectDeleterWorker,
     RawPageDecompressorWorker,
 )
 
@@ -33,6 +34,7 @@ _MARK_PROCESSED_SQL = """
     UPDATE raw_pages
     SET status = 'processed', processed_at = now()
     WHERE url_hash = ANY($1::bytea[])
+    RETURNING blob_key
 """
 
 _REQUEUE_STALE_SQL = """
@@ -112,16 +114,20 @@ async def _flushProcessed(
     stats: dict[str, int],
     logger: Logger,
     reason: str,
+    objectDeleter: ObjectDeleterWorker | None = None,
 ) -> None:
-    """Batch-mark extracted raw_pages rows as status='processed'."""
+    """Batch-mark extracted raw_pages rows as status='processed' and enqueue raw blobs for deletion."""
     if not batch:
         return
     t0 = time.perf_counter()
     try:
         async with pool.acquire() as conn:
-            status = await conn.execute(_MARK_PROCESSED_SQL, batch)
-        updated = int(status.rsplit(" ", 1)[-1]) if status else 0
+            rows = await conn.fetch(_MARK_PROCESSED_SQL, batch)
+        updated = len(rows)
         stats["markedProcessed"] += updated
+        if objectDeleter is not None and rows:
+            blobKeys = [row["blob_key"] for row in rows if row["blob_key"]]
+            await objectDeleter.deleteKeys(blobKeys)
         elapsedMs = (time.perf_counter() - t0) * 1000.0
         await logger.log(
             f"Marked {len(batch):,} raw_pages rows processed in {elapsedMs:.0f}ms "
@@ -143,8 +149,9 @@ async def runMarkProcessedLoop(
     extractionMonitor: ExtractionMonitor,
     stats: dict[str, int],
     logger: Logger,
+    objectDeleter: ObjectDeleterWorker | None = None,
 ) -> None:
-    """Drain uploaded ExtractedStorageWorker pointers and batch-mark raw_pages as processed."""
+    """Drain uploaded ExtractedStorageWorker pointers, mark raw_pages processed, and delete raw blobs."""
     buffer: list[bytes] = []
     lastFlush = time.monotonic()
     try:
@@ -157,7 +164,14 @@ async def runMarkProcessedLoop(
                 if remaining <= 0:
                     batch = buffer
                     buffer = []
-                    await _flushProcessed(pool, batch, stats, logger, reason="timer")
+                    await _flushProcessed(
+                        pool,
+                        batch,
+                        stats,
+                        logger,
+                        reason="timer",
+                        objectDeleter=objectDeleter,
+                    )
                     lastFlush = time.monotonic()
                     continue
                 try:
@@ -167,7 +181,14 @@ async def runMarkProcessedLoop(
                 except TimeoutError:
                     batch = buffer
                     buffer = []
-                    await _flushProcessed(pool, batch, stats, logger, reason="timer")
+                    await _flushProcessed(
+                        pool,
+                        batch,
+                        stats,
+                        logger,
+                        reason="timer",
+                        objectDeleter=objectDeleter,
+                    )
                     lastFlush = time.monotonic()
                     continue
 
@@ -179,7 +200,14 @@ async def runMarkProcessedLoop(
             if len(buffer) >= processedBatchSize:
                 batch = buffer
                 buffer = []
-                await _flushProcessed(pool, batch, stats, logger, reason="batch")
+                await _flushProcessed(
+                    pool,
+                    batch,
+                    stats,
+                    logger,
+                    reason="batch",
+                    objectDeleter=objectDeleter,
+                )
                 lastFlush = time.monotonic()
     finally:
         # Drain any remaining items already sitting in outQueue before exiting.
@@ -194,7 +222,14 @@ async def runMarkProcessedLoop(
             if pointer.get("urlHash"):
                 buffer.append(bytes.fromhex(pointer["urlHash"]))
         if buffer:
-            await _flushProcessed(pool, buffer, stats, logger, reason="shutdown")
+            await _flushProcessed(
+                pool,
+                buffer,
+                stats,
+                logger,
+                reason="shutdown",
+                objectDeleter=objectDeleter,
+            )
 
 
 async def pollExternalMonitors(
@@ -234,6 +269,7 @@ async def reportProgress(
         loopInfo = snap["eventLoop"]
         decW = snap["workers"]["decompress"]
         putW = snap["workers"]["upload"]
+        delW = snap["workers"].get("delete")
         b = es["bytes"]
         q = es["quality"]
         errs = sum(es["errors"].values())
@@ -245,11 +281,18 @@ async def reportProgress(
         kfk = (externalCache.get("kafka") or {}).get("topics", {})
         kfkRaw = kfk.get(config.KAFKA_RAW_PAGES_TOPIC, {})
 
+        delPart = (
+            f"DelW: {delW['busyCount']}/{delW['concurrency']} (q={delW['inQueue']}, {delW['completedRate']:5.1f}/s) | "
+            if delW is not None
+            else ""
+        )
+
         line = (
             f"[{snap['elapsedSec']:6.1f}s] "
             f"Extracted: {stats['extracted']:,}/{targetStr} ({es['pagesPerSec']:5.1f}/s) | "
             f"DecompW: {decW['busyCount']}/{decW['concurrency']} (q={decW['inQueue']}, out={decW['outQueue']}, {decW['completedRate']:5.1f}/s) | "
             f"PutW: {putW['busyCount']}/{putW['concurrency']} (q={putW['inQueue']}, {putW['completedRate']:5.1f}/s) | "
+            f"{delPart}"
             f"CPU: {cpu['processPct']:.0f}%/{cpu['processNormalizedPct']:.0f}% | "
             f"RAM: {mem['rssMb']:.0f}MB | "
             f"Loop: {loopInfo['lagMaxMs']:.1f}ms | "
@@ -270,6 +313,8 @@ async def runExtraction(
     extractConcurrency: int = 8,
     decompressConcurrency: int = config.RAW_PAGE_DECOMPRESS_CONCURRENCY,
     uploadConcurrency: int = config.S3_PARSED_UPLOAD_CONCURRENCY,
+    deleteConcurrency: int = config.S3_DELETE_CONCURRENCY,
+    keepRaw: bool = False,
 ) -> None:
     """Run the standalone raw-pages extraction pipeline until limit or Ctrl+C."""
     stopEvent = asyncio.Event()
@@ -294,15 +339,21 @@ async def runExtraction(
     refiller = KafkaWorker(mode="raw_pages")
     decompressor = RawPageDecompressorWorker(concurrency=decompressConcurrency)
     extractedStorage = ExtractedStorageWorker(concurrency=uploadConcurrency)
+    objectDeleter = (
+        None if keepRaw else ObjectDeleterWorker(concurrency=deleteConcurrency)
+    )
     extractor = PageContentExtractor()
     executor = ThreadPoolExecutor(
         max_workers=extractConcurrency,
         thread_name_prefix="moomle-extract",
     )
 
+    monitoredWorkers = {"decompress": decompressor, "upload": extractedStorage}
+    if objectDeleter is not None:
+        monitoredWorkers["delete"] = objectDeleter
     resourceMonitor = ResourceMonitor(
         context=context,
-        workers={"decompress": decompressor, "upload": extractedStorage},
+        workers=monitoredWorkers,
     )
     extractionMonitor = ExtractionMonitor()
     rawPagesMonitor = RawPagesMonitor(pool=pool)
@@ -340,7 +391,8 @@ async def runExtraction(
         targetStr = str(limit) if limit is not None else "inf"
         await logger.log(
             f"Extraction starting (limit={targetStr}, extractConc={extractConcurrency}, "
-            f"decompressConc={decompressConcurrency}, uploadConc={uploadConcurrency})",
+            f"decompressConc={decompressConcurrency}, uploadConc={uploadConcurrency}, "
+            f"deleteConc={0 if keepRaw else deleteConcurrency}, keepRaw={keepRaw})",
             source="extract",
         )
 
@@ -352,6 +404,8 @@ async def runExtraction(
         await refiller.start(context)
         await decompressor.start(context)
         await extractedStorage.start(context)
+        if objectDeleter is not None:
+            await objectDeleter.start(context)
 
         externalCache["rawPages"] = await rawPagesMonitor.snapshot()
         externalCache["seaweed"] = await seaweedMonitor.snapshotBuckets()
@@ -375,7 +429,12 @@ async def runExtraction(
         ]
         markTask = asyncio.create_task(
             runMarkProcessedLoop(
-                extractedStorage, pool, extractionMonitor, stats, logger
+                extractedStorage,
+                pool,
+                extractionMonitor,
+                stats,
+                logger,
+                objectDeleter=objectDeleter,
             )
         )
         extPollTask = asyncio.create_task(
@@ -418,6 +477,9 @@ async def runExtraction(
         if markTask is not None:
             markTask.cancel()
             await asyncio.gather(markTask, return_exceptions=True)
+        # Drain deletions only after markTask flushes its final shutdown batch.
+        if objectDeleter is not None:
+            await objectDeleter.stop()
         await refiller.stop()
 
         finalRes = resourceMonitor.snapshot()
@@ -442,10 +504,16 @@ async def runExtraction(
         swParsed = finalSw.get(config.S3_PARSED_BUCKET, {})
         kfkRaw = (finalKfk.get("topics") or {}).get(config.KAFKA_RAW_PAGES_TOPIC, {})
 
+        deletedSummary = (
+            f" | Deleted raw: {objectDeleter.deleted:,} (miss={objectDeleter.notFound:,}, err={objectDeleter.errors:,})"
+            if objectDeleter is not None
+            else " | Deleted raw: disabled (--keep-raw)"
+        )
         summaryLine = (
             f"Extracted: {stats['extracted']:,}/{str(limit) if limit is not None else 'inf'} "
             f"in {elapsed:.2f}s ({stats['extracted'] / elapsed if elapsed > 0 else 0.0:.2f} pages/sec) | "
             f"Uploaded: {stats['uploaded']:,} | Marked processed: {stats['markedProcessed']:,}"
+            f"{deletedSummary}"
         )
         bytesLine = (
             f"Bytes:     HTML {_fmtMb(b['htmlCompressed'])} -> {_fmtMb(b['htmlDecompressed'])} "
@@ -510,10 +578,26 @@ def main() -> None:
         default=config.S3_PARSED_UPLOAD_CONCURRENCY,
         help=f"Concurrent Protobuf compress + S3 upload tasks (default: {config.S3_PARSED_UPLOAD_CONCURRENCY})",
     )
+    cli.add_argument(
+        "--delete-conc",
+        type=int,
+        default=config.S3_DELETE_CONCURRENCY,
+        help=f"Concurrent raw-page S3 delete tasks (default: {config.S3_DELETE_CONCURRENCY})",
+    )
+    cli.add_argument(
+        "--keep-raw",
+        action="store_true",
+        help="Keep raw HTML blobs in moomle-pages after marking rows processed",
+    )
     args = cli.parse_args()
     if args.limit is not None and args.limit <= 0:
         cli.error("--limit must be a positive integer")
-    if args.extract_conc <= 0 or args.decompress_conc <= 0 or args.upload_conc <= 0:
+    if (
+        args.extract_conc <= 0
+        or args.decompress_conc <= 0
+        or args.upload_conc <= 0
+        or args.delete_conc <= 0
+    ):
         cli.error("Concurrency values must be positive integers")
 
     asyncio.run(
@@ -523,6 +607,8 @@ def main() -> None:
             extractConcurrency=args.extract_conc,
             decompressConcurrency=args.decompress_conc,
             uploadConcurrency=args.upload_conc,
+            deleteConcurrency=args.delete_conc,
+            keepRaw=args.keep_raw,
         )
     )
 

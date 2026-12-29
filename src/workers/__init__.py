@@ -1,6 +1,7 @@
 from .extractedStorage import ExtractedStorageWorker
 from .kafka import KafkaWorker
 from .kafkaConsumer import KafkaURLConsumerWorker
+from .objectDeleter import ObjectDeleterWorker
 from .objectStorage import ObjectStorageWorker
 from .parser import ParserWorker
 from .postgres import PostgresURLWorker
