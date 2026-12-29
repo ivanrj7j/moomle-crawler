@@ -84,11 +84,15 @@ S3_ENDPOINT = os.getenv("S3_ENDPOINT", "http://localhost:8333")
 SEAWEED_MASTER_URL = os.getenv("SEAWEED_MASTER_URL", "http://localhost:9333")
 # Bucket holding zstd-compressed HTML blobs (pages/<url_hash>.zst).
 S3_BUCKET = os.getenv("S3_BUCKET", "moomle-pages")
+# Bucket holding zstd-compressed Protobuf ExtractedPage blobs (docs/<urlHash>.pb.zst).
+S3_PARSED_BUCKET = os.getenv("S3_PARSED_BUCKET", "moomle-parsed")
 # Optional S3 credentials (leave empty for unauthenticated local SeaweedFS).
 S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "")
 S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "")
 # Number of concurrent async S3 upload tasks in ObjectStorageWorker.
 S3_UPLOAD_CONCURRENCY = 16
+# Number of concurrent serialize/compress/upload tasks in ExtractedStorageWorker.
+S3_PARSED_UPLOAD_CONCURRENCY = 16
 
 # --- Apache Kafka ---
 # Comma-separated broker addresses (overridable via environment variable).

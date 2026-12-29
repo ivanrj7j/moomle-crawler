@@ -161,12 +161,14 @@ services:
     command:
       - |
         set -e
-        BUCKET="$${S3_BUCKET:-moomle-pages}"
-        echo "Ensuring SeaweedFS S3 bucket '$$BUCKET' exists..."
-        echo "s3.bucket.create -name $$BUCKET" | weed shell -master=seaweedfs:9333 || true
-        echo "s3.configure -user=anonymous -actions=Read,Write,List,Tagging,Admin -buckets=$$BUCKET -apply" | weed shell -master=seaweedfs:9333
+        for BUCKET in "$${S3_BUCKET:-moomle-pages}" "$${S3_PARSED_BUCKET:-moomle-parsed}"; do
+          echo "Ensuring SeaweedFS S3 bucket '$$BUCKET' exists..."
+          echo "s3.bucket.create -name $$BUCKET" | weed shell -master=seaweedfs:9333 || true
+          echo "s3.configure -user=anonymous -actions=Read,Write,List,Tagging,Admin -buckets=$$BUCKET -apply" | weed shell -master=seaweedfs:9333
+        done
     environment:
       S3_BUCKET: ${S3_BUCKET:-moomle-pages}
+      S3_PARSED_BUCKET: ${S3_PARSED_BUCKET:-moomle-parsed}
     networks:
       - moomle
 

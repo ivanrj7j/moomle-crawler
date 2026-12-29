@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from aiokafka import AIOKafkaConsumer, TopicPartition
+from aiokafka.admin import AIOKafkaAdminClient
 
 import src.config as config
 
 
 class KafkaMonitor:
-    """Queries Kafka topic partition offsets to report message counts per topic."""
+    """Queries Kafka partition offsets and optional consumer-group lag per topic."""
 
     def __init__(
         self,
@@ -16,14 +17,24 @@ class KafkaMonitor:
             config.KAFKA_RAW_PAGES_TOPIC,
             "parsed-documents",
         ),
+        consumerGroups: dict[str, str] | None = None,
     ):
-        """Initialize a metadata-only Kafka consumer (no group_id, never rebalances)."""
+        """Initialize a metadata-only Kafka consumer and admin client (never rebalances)."""
         self._bootstrapServers = bootstrapServers
         self._defaultTopics = defaultTopics
+        self._consumerGroups = (
+            dict(consumerGroups)
+            if consumerGroups is not None
+            else {
+                config.KAFKA_URLS_TOPIC: config.KAFKA_CONSUMER_GROUP_ID,
+                config.KAFKA_RAW_PAGES_TOPIC: config.KAFKA_RAW_PAGES_GROUP_ID,
+            }
+        )
         self._consumer: AIOKafkaConsumer | None = None
+        self._admin: AIOKafkaAdminClient | None = None
 
     async def start(self) -> None:
-        """Connect the metadata-only Kafka consumer."""
+        """Connect the metadata-only Kafka consumer and admin client."""
         if self._consumer is None:
             consumer = AIOKafkaConsumer(
                 bootstrap_servers=self._bootstrapServers,
@@ -31,12 +42,19 @@ class KafkaMonitor:
             )
             await consumer.start()
             self._consumer = consumer
+        if self._admin is None:
+            admin = AIOKafkaAdminClient(bootstrap_servers=self._bootstrapServers)
+            await admin.start()
+            self._admin = admin
 
     async def stop(self) -> None:
-        """Close the metadata-only Kafka consumer."""
+        """Close the metadata-only Kafka consumer and admin client."""
         if self._consumer is not None:
             await self._consumer.stop()
             self._consumer = None
+        if self._admin is not None:
+            await self._admin.close()
+            self._admin = None
 
     async def snapshot(self) -> dict:
         """Return message counts and partition counts for all non-internal Kafka topics."""
@@ -75,11 +93,29 @@ class KafkaMonitor:
                     max(0, endOffsets.get(tp, 0) - beginOffsets.get(tp, 0))
                     for tp in tps
                 )
+                lag: int | None = None
+                groupId = self._consumerGroups.get(topic)
+                if groupId and tps and self._admin is not None:
+                    committed = await self._admin.list_consumer_group_offsets(
+                        groupId, partitions=tps
+                    )
+                    lag = 0
+                    for tp in tps:
+                        begin = beginOffsets.get(tp, 0)
+                        end = endOffsets.get(tp, 0)
+                        meta = committed.get(tp)
+                        offset = (
+                            meta.offset if meta is not None and meta.offset >= 0 else 0
+                        )
+                        lag += max(0, end - max(offset, begin))
+
                 totalMessages += msgs
                 topics[topic] = {
                     "messages": msgs,
                     "partitions": len(tps),
                     "endOffset": sum(endOffsets.get(tp, 0) for tp in tps),
+                    "groupId": groupId,
+                    "lag": lag,
                 }
             return {
                 "topics": topics,

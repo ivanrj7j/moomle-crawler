@@ -1,3 +1,4 @@
+from .extractedStorage import ExtractedStorageWorker
 from .kafka import KafkaWorker
 from .kafkaConsumer import KafkaURLConsumerWorker
 from .objectStorage import ObjectStorageWorker
