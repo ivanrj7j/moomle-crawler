@@ -61,7 +61,7 @@ class PostgresURLWorker(Worker):
 
     @property
     def pool(self) -> asyncpg.Pool | None:
-        """Expose the shared asyncpg pool so downstream workers (e.g. KafkaURLWorker) can reuse it."""
+        """Expose the shared asyncpg pool so downstream workers (e.g. KafkaWorker) can reuse it."""
         return self._pool
 
     async def getStatusCounts(self) -> dict[str, int]:

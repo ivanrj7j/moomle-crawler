@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
@@ -15,7 +16,9 @@ from .worker import Worker
 if TYPE_CHECKING:
     from ..context import Context
 
-_CLAIM_SQL = """
+KafkaWorkerMode = Literal["urls", "raw_pages"]
+
+_CLAIM_URLS_SQL = """
     WITH candidates AS (
         SELECT url_hash, host, priority, discovered_at
         FROM urls
@@ -45,39 +48,112 @@ _CLAIM_SQL = """
     RETURNING u.url_hash, u.url, u.host, p.rn
 """
 
-_RELEASE_SQL = """
+_RELEASE_URLS_SQL = """
     UPDATE urls
     SET status = 'pending', queued_at = NULL
     WHERE url_hash = ANY($1::bytea[])
 """
 
+_CLAIM_RAW_PAGES_SQL = """
+    UPDATE raw_pages
+    SET status = 'queued', queued_at = now()
+    WHERE url_hash IN (
+        SELECT url_hash
+        FROM raw_pages
+        WHERE status = 'stored'
+        ORDER BY fetched_at ASC
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED
+    )
+    RETURNING url_hash, url, blob_key, size_bytes
+"""
 
-class KafkaURLWorker(Worker):
-    """Refills Kafka urls-to-crawl from PostgreSQL to maintain targetActive unconsumed messages."""
+_RELEASE_RAW_PAGES_SQL = """
+    UPDATE raw_pages
+    SET status = 'stored', queued_at = NULL
+    WHERE url_hash = ANY($1::bytea[])
+"""
+
+
+def _modeDefaults(mode: KafkaWorkerMode) -> dict:
+    """Return topic, consumer group, batching, compression, and log defaults for mode."""
+    if mode == "urls":
+        return {
+            "topic": config.KAFKA_URLS_TOPIC,
+            "consumerGroupId": config.KAFKA_CONSUMER_GROUP_ID,
+            "targetActive": config.KAFKA_TARGET_ACTIVE_URLS,
+            "refillBatchSize": config.KAFKA_REFILL_BATCH_SIZE,
+            "refillInterval": config.KAFKA_REFILL_INTERVAL,
+            "compressionType": "gzip",
+            "logSource": "kafka",
+            "releaseStatus": "pending",
+            "itemLabel": "URLs",
+        }
+    if mode == "raw_pages":
+        return {
+            "topic": config.KAFKA_RAW_PAGES_TOPIC,
+            "consumerGroupId": config.KAFKA_RAW_PAGES_GROUP_ID,
+            "targetActive": config.KAFKA_RAW_PAGES_TARGET_ACTIVE,
+            "refillBatchSize": config.KAFKA_RAW_PAGES_REFILL_BATCH_SIZE,
+            "refillInterval": config.KAFKA_RAW_PAGES_REFILL_INTERVAL,
+            "compressionType": None,
+            "logSource": "kafka-raw-pages",
+            "releaseStatus": "stored",
+            "itemLabel": "raw-page pointers",
+        }
+    raise ValueError(
+        f"Unsupported KafkaWorker mode: {mode!r} (expected 'urls' or 'raw_pages')"
+    )
+
+
+class KafkaWorker(Worker):
+    """Configurable PostgreSQL-to-Kafka refiller supporting 'urls' and 'raw_pages' modes."""
 
     def __init__(
         self,
+        mode: KafkaWorkerMode = "urls",
         bootstrapServers: str = config.KAFKA_BOOTSTRAP_SERVERS,
-        topic: str = config.KAFKA_URLS_TOPIC,
-        consumerGroupId: str = config.KAFKA_CONSUMER_GROUP_ID,
-        targetActive: int = config.KAFKA_TARGET_ACTIVE_URLS,
-        refillBatchSize: int = config.KAFKA_REFILL_BATCH_SIZE,
-        refillInterval: float = config.KAFKA_REFILL_INTERVAL,
+        topic: str | None = None,
+        consumerGroupId: str | None = None,
+        targetActive: int | None = None,
+        refillBatchSize: int | None = None,
+        refillInterval: float | None = None,
         dsn: str = config.DATABASE_URL,
-        compressionType: str = "gzip",
+        compressionType: str | None = None,
         claimWindowMultiplier: int = config.KAFKA_CLAIM_WINDOW_MULTIPLIER,
     ):
-        """Initialize the PostgreSQL-to-Kafka URL refiller."""
+        """Initialize the refiller for mode ('urls' or 'raw_pages') with optional overrides."""
+        defaults = _modeDefaults(mode)
         super().__init__(concurrency=1)
+        self.mode: KafkaWorkerMode = mode
         self._bootstrapServers = bootstrapServers
-        self._topic = topic
-        self._consumerGroupId = consumerGroupId
-        self._targetActive = targetActive
-        self._refillBatchSize = refillBatchSize
-        self._refillInterval = refillInterval
+        self._topic = topic if topic is not None else defaults["topic"]
+        self._consumerGroupId = (
+            consumerGroupId
+            if consumerGroupId is not None
+            else defaults["consumerGroupId"]
+        )
+        self._targetActive = (
+            targetActive if targetActive is not None else defaults["targetActive"]
+        )
+        self._refillBatchSize = (
+            refillBatchSize
+            if refillBatchSize is not None
+            else defaults["refillBatchSize"]
+        )
+        self._refillInterval = (
+            refillInterval if refillInterval is not None else defaults["refillInterval"]
+        )
         self._dsn = dsn
-        self._compressionType = compressionType
+        self._compressionType = (
+            compressionType
+            if compressionType is not None
+            else defaults["compressionType"]
+        )
         self._claimWindowMultiplier = max(1, claimWindowMultiplier)
+        self._logSource: str = defaults["logSource"]
+        self._releaseStatus: str = defaults["releaseStatus"]
+        self._itemLabel: str = defaults["itemLabel"]
 
         self._producer: AIOKafkaProducer | None = None
         self._admin: AIOKafkaAdminClient | None = None
@@ -88,11 +164,11 @@ class KafkaURLWorker(Worker):
         self.lastActive = 0
 
     def wake(self) -> None:
-        """Wake the refill loop immediately (e.g. after PostgresURLWorker persists new URLs)."""
+        """Wake the refill loop immediately after upstream writes persist new rows."""
         self._wakeup.set()
 
     async def start(self, context: Context | None = None):
-        """Connect Kafka producer/metadata clients and attach (or open) the PostgreSQL pool."""
+        """Connect Kafka producer/metadata clients and attach (or open) the shared Postgres pool."""
         self._context = context
         if (
             context is not None
@@ -119,7 +195,7 @@ class KafkaURLWorker(Worker):
             await self._admin.start()
 
         if self._metaConsumer is None:
-            # No group_id so end_offsets() never joins or rebalances the consumer group.
+            # No group_id so offset queries never join or rebalance the consumer group.
             self._metaConsumer = AIOKafkaConsumer(
                 bootstrap_servers=self._bootstrapServers,
                 enable_auto_commit=False,
@@ -128,9 +204,10 @@ class KafkaURLWorker(Worker):
 
         await super().start(context)
         await self._log(
-            f"Kafka refiller started (topic='{self._topic}', group='{self._consumerGroupId}', "
-            f"targetActive={self._targetActive:,}, batchSize={self._refillBatchSize:,})",
-            source="kafka",
+            f"Kafka refiller started (mode='{self.mode}', topic='{self._topic}', "
+            f"group='{self._consumerGroupId}', targetActive={self._targetActive:,}, "
+            f"batchSize={self._refillBatchSize:,})",
+            source=self._logSource,
         )
 
     async def stop(self):
@@ -155,12 +232,17 @@ class KafkaURLWorker(Worker):
                 await self._pool.close()
                 self._pool = None
             await self._log(
-                f"Kafka refiller stopped (total={self.completed:,}, lastActive={self.lastActive:,})",
-                source="kafka",
+                f"Kafka refiller stopped (mode='{self.mode}', total={self.completed:,}, "
+                f"lastActive={self.lastActive:,})",
+                source=self._logSource,
             )
 
     async def getActiveCount(self) -> int:
-        """Return total unconsumed messages across all topic partitions for consumerGroupId."""
+        """Return live unconsumed messages across all partitions for consumerGroupId.
+
+        Clamps committed offsets to beginning offsets so retention-expired messages
+        are not counted as still active.
+        """
         assert self._producer is not None
         assert self._admin is not None
         assert self._metaConsumer is not None
@@ -169,6 +251,7 @@ class KafkaURLWorker(Worker):
         if not partitions:
             return 0
         tps = [TopicPartition(self._topic, p) for p in partitions]
+        beginOffsets = await self._metaConsumer.beginning_offsets(tps)
         endOffsets = await self._metaConsumer.end_offsets(tps)
         committedOffsets = await self._admin.list_consumer_group_offsets(
             self._consumerGroupId, partitions=tps
@@ -176,15 +259,56 @@ class KafkaURLWorker(Worker):
 
         active = 0
         for tp in tps:
+            begin = beginOffsets.get(tp, 0)
             end = endOffsets.get(tp, 0)
             meta = committedOffsets.get(tp)
             committed = meta.offset if meta is not None and meta.offset >= 0 else 0
-            active += max(0, end - committed)
+            active += max(0, end - max(committed, begin))
         self.lastActive = active
         return active
 
+    async def _claimRows(self, limit: int) -> list[asyncpg.Record]:
+        """Claim up to limit rows from PostgreSQL according to the configured mode."""
+        assert self._pool is not None
+        if self.mode == "urls":
+            candidateLimit = min(
+                max(limit * self._claimWindowMultiplier, 10_000), 50_000
+            )
+            async with self._pool.acquire() as conn:
+                rows = await conn.fetch(_CLAIM_URLS_SQL, limit, candidateLimit)
+            # Preserve round-robin host interleaving order when publishing to Kafka.
+            return sorted(rows, key=lambda r: r["rn"])
+
+        async with self._pool.acquire() as conn:
+            return await conn.fetch(_CLAIM_RAW_PAGES_SQL, limit)
+
+    def _encodeRow(self, row: asyncpg.Record) -> tuple[bytes, bytes | None]:
+        """Encode a claimed Postgres record into (valueBytes, keyBytes) for Kafka."""
+        if self.mode == "urls":
+            key = row["host"].encode("utf-8") if row["host"] else None
+            return row["url"].encode("utf-8"), key
+
+        urlHash = bytes(row["url_hash"])
+        payload = json.dumps(
+            {
+                "url_hash": urlHash.hex(),
+                "url": row["url"],
+                "blob_key": row["blob_key"],
+                "size_bytes": row["size_bytes"],
+            }
+        ).encode("utf-8")
+        return payload, urlHash
+
+    async def _releaseRows(self, rows: list[asyncpg.Record]) -> None:
+        """Roll claimed rows back to their pre-queued status after a Kafka publish failure."""
+        assert self._pool is not None
+        sql = _RELEASE_URLS_SQL if self.mode == "urls" else _RELEASE_RAW_PAGES_SQL
+        hashes = [row["url_hash"] for row in rows]
+        async with self._pool.acquire() as conn:
+            await conn.execute(sql, hashes)
+
     async def _refillOnce(self) -> int:
-        """Check Kafka lag, claim pending URLs from PostgreSQL if below targetActive, and publish them."""
+        """Check Kafka lag, claim rows from PostgreSQL if below targetActive, and publish them."""
         if self._pool is None or self._producer is None:
             return 0
 
@@ -194,46 +318,40 @@ class KafkaURLWorker(Worker):
             return 0
 
         limit = min(deficit, self._refillBatchSize)
-        candidateLimit = min(max(limit * self._claimWindowMultiplier, 10_000), 50_000)
         t0 = time.perf_counter()
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(_CLAIM_SQL, limit, candidateLimit)
-
+        rows = await self._claimRows(limit)
         if not rows:
             return 0
 
-        # Preserve round-robin host interleaving order when publishing to Kafka.
-        rows = sorted(rows, key=lambda r: r["rn"])
-
         count = len(rows)
         try:
-            futures = [
-                await self._producer.send(
-                    self._topic,
-                    value=row["url"].encode("utf-8"),
-                    key=row["host"].encode("utf-8") if row["host"] else None,
+            futures = []
+            for row in rows:
+                value, key = self._encodeRow(row)
+                futures.append(
+                    await self._producer.send(
+                        self._topic,
+                        value=value,
+                        key=key,
+                    )
                 )
-                for row in rows
-            ]
             await asyncio.gather(*futures)
         except Exception as error:
             self.workerStats[0].errors += count
-            hashes = [row["url_hash"] for row in rows]
             try:
-                async with self._pool.acquire() as conn:
-                    await conn.execute(_RELEASE_SQL, hashes)
+                await self._releaseRows(rows)
             except Exception as releaseError:
                 await self._log(
-                    f"Failed to release {count:,} queued URLs back to pending: "
+                    f"Failed to release {count:,} {self._itemLabel} back to '{self._releaseStatus}': "
                     f"{type(releaseError).__name__}: {releaseError}",
                     level="ERROR",
-                    source="kafka",
+                    source=self._logSource,
                 )
             await self._log(
-                f"Failed to refill {count:,} URLs to Kafka topic '{self._topic}': "
+                f"Failed to refill {count:,} {self._itemLabel} to Kafka topic '{self._topic}': "
                 f"{type(error).__name__}: {error}",
                 level="ERROR",
-                source="kafka",
+                source=self._logSource,
             )
             return 0
 
@@ -242,9 +360,9 @@ class KafkaURLWorker(Worker):
         self.workerStats[0].completed += count
         self.lastActive = active + count
         await self._log(
-            f"Refilled {count:,} URLs to Kafka topic '{self._topic}' in {elapsedMs:.0f}ms "
+            f"Refilled {count:,} {self._itemLabel} to Kafka topic '{self._topic}' in {elapsedMs:.0f}ms "
             f"(active={self.lastActive:,}/{self._targetActive:,}, total={self.completed:,})",
-            source="kafka",
+            source=self._logSource,
         )
         return count
 
@@ -257,9 +375,10 @@ class KafkaURLWorker(Worker):
             except Exception as error:
                 self.workerStats[workerID].errors += 1
                 await self._log(
-                    f"Kafka refill check failed: {type(error).__name__}: {error}",
+                    f"Kafka refill check failed (mode='{self.mode}'): "
+                    f"{type(error).__name__}: {error}",
                     level="ERROR",
-                    source="kafka",
+                    source=self._logSource,
                 )
                 timeout = self._refillInterval
             else:

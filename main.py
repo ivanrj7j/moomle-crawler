@@ -13,12 +13,11 @@ from src.monitors import KafkaMonitor, ResourceMonitor, SeaweedMonitor
 from src.tui import MoomleTUI
 from src.workers import (
     KafkaURLConsumerWorker,
-    KafkaURLWorker,
+    KafkaWorker,
     ObjectStorageWorker,
     ParserWorker,
     PostgresStatusWorker,
     PostgresURLWorker,
-    RawPageRefillerWorker,
     RequesterWorker,
 )
 
@@ -96,8 +95,8 @@ def buildProgressPayload(
     postgresURLWorker: PostgresURLWorker | None,
     postgresStatusWorker: PostgresStatusWorker | None,
     objectStorageWorker: ObjectStorageWorker | None,
-    rawPageRefillerWorker: RawPageRefillerWorker | None,
-    kafkaURLWorker: KafkaURLWorker | None,
+    rawPageRefillerWorker: KafkaWorker | None,
+    kafkaURLWorker: KafkaWorker | None,
     kafkaConsumerWorker: KafkaURLConsumerWorker | None,
 ) -> dict:
     """Bundle snapshot and pipeline worker counters for console and TUI reporting."""
@@ -152,8 +151,8 @@ async def reportProgress(
     postgresURLWorker: PostgresURLWorker | None = None,
     postgresStatusWorker: PostgresStatusWorker | None = None,
     objectStorageWorker: ObjectStorageWorker | None = None,
-    rawPageRefillerWorker: RawPageRefillerWorker | None = None,
-    kafkaURLWorker: KafkaURLWorker | None = None,
+    rawPageRefillerWorker: KafkaWorker | None = None,
+    kafkaURLWorker: KafkaWorker | None = None,
     kafkaConsumerWorker: KafkaURLConsumerWorker | None = None,
     tuiApp: MoomleTUI | None = None,
     target: int | None = targetDownloads,
@@ -334,8 +333,8 @@ async def runCrawl(
     postgresURLWorker = PostgresURLWorker()
     postgresStatusWorker = PostgresStatusWorker()
     objectStorageWorker = ObjectStorageWorker()
-    rawPageRefillerWorker = RawPageRefillerWorker()
-    kafkaURLWorker = KafkaURLWorker()
+    rawPageRefillerWorker = KafkaWorker(mode="raw_pages")
+    kafkaURLWorker = KafkaWorker(mode="urls")
     kafkaConsumerWorker = KafkaURLConsumerWorker()
     # Bounded queue gives instant event-driven backpressure with no polling sleep.
     requestWorker.inQueue = asyncio.Queue(maxsize=maxQueuedUrls)

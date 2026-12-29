@@ -7,13 +7,12 @@ from .logger import Logger
 
 if TYPE_CHECKING:
     from .frontier.urlFrontier import URLFrontier
-    from .workers.kafka import KafkaURLWorker
+    from .workers.kafka import KafkaWorker
     from .workers.kafkaConsumer import KafkaURLConsumerWorker
     from .workers.objectStorage import ObjectStorageWorker
     from .workers.parser import ParserWorker
     from .workers.postgres import PostgresURLWorker
     from .workers.postgresStatus import PostgresStatusWorker
-    from .workers.rawPageRefiller import RawPageRefillerWorker
     from .workers.requester import RequesterWorker
 
 
@@ -27,8 +26,8 @@ class Context:
     postgresURLWorker: PostgresURLWorker | None = None
     postgresStatusWorker: PostgresStatusWorker | None = None
     objectStorageWorker: ObjectStorageWorker | None = None
-    rawPageRefillerWorker: RawPageRefillerWorker | None = None
-    kafkaURLWorker: KafkaURLWorker | None = None
+    rawPageRefillerWorker: KafkaWorker | None = None
+    kafkaURLWorker: KafkaWorker | None = None
     kafkaConsumerWorker: KafkaURLConsumerWorker | None = None
     frontier: URLFrontier | None = None
     rateLimitedHosts: dict[str, float] = field(default_factory=dict)
