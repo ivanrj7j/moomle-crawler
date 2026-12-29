@@ -9,6 +9,8 @@ import pyarrow.parquet as pq
 
 import src.config as config
 
+from .authorityKey import DEFAULT_RULES_PATH, loadAuthorityRules
+
 _CREATE_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS authority_ranks (
         authority_key     TEXT PRIMARY KEY,
@@ -55,9 +57,12 @@ class AuthorityRankScorer:
         edgesDir: str | Path = "data/pagerank/edges",
         outputPath: str | Path = "data/pagerank/ranks.parquet",
         damping: float = 0.85,
-        maxIterations: int = 30,
+        maxIterations: int = 50,
         tolerance: float = 1e-6,
         nofollowWeight: float = 0.0,
+        virtualOutFloor: float = 50.0,
+        inDegreeBlend: bool = True,
+        rulesPath: str | Path | None = DEFAULT_RULES_PATH,
         threads: int | None = None,
     ):
         """Initialize scorer parameters and Parquet input/output paths."""
@@ -67,6 +72,8 @@ class AuthorityRankScorer:
             raise ValueError("maxIterations must be positive")
         if nofollowWeight < 0.0:
             raise ValueError("nofollowWeight must be non-negative")
+        if virtualOutFloor < 0.0:
+            raise ValueError("virtualOutFloor must be non-negative")
 
         self._edgesDir = Path(edgesDir)
         self._outputPath = Path(outputPath)
@@ -74,7 +81,21 @@ class AuthorityRankScorer:
         self._maxIterations = maxIterations
         self._tolerance = tolerance
         self._nofollowWeight = nofollowWeight
+        self._virtualOutFloor = float(virtualOutFloor)
+        self._inDegreeBlend = inDegreeBlend
+        self._rulesPath = Path(rulesPath) if rulesPath is not None else None
         self._threads = threads
+
+    def _loadReservedPairs(self) -> list[tuple[str, str]]:
+        """Return (reservedPrefix, parentDomain) pairs from authorityRules.json."""
+        if self._rulesPath is None or not self._rulesPath.is_file():
+            return []
+        rules = loadAuthorityRules(self._rulesPath)
+        pairs: list[tuple[str, str]] = []
+        for domain, paths in rules.reservedPaths.items():
+            for seg in paths:
+                pairs.append((f"{domain}/{seg}", domain))
+        return pairs
 
     def _edgesGlob(self) -> str:
         """Resolve the Parquet glob pattern for edge shards."""
@@ -96,21 +117,91 @@ class AuthorityRankScorer:
             if self._threads is not None and self._threads > 0:
                 con.execute(f"SET threads = {self._threads}")
 
-            # 1. Collapse edge shards and compute sublinear dofollow-weighted edges.
-            con.execute(
-                f"""
-                CREATE TABLE rawAgg AS
-                SELECT
-                    srcKey,
-                    dstKey,
-                    SUM(linkCount)::BIGINT AS linkCount,
-                    SUM(nofollowCount)::BIGINT AS nofollowCount,
-                    GREATEST(0::BIGINT, SUM(linkCount)::BIGINT - SUM(nofollowCount)::BIGINT) AS dofollowCount
-                FROM read_parquet('{globPattern}')
-                WHERE srcKey <> '' AND dstKey <> ''
-                GROUP BY srcKey, dstKey
-                """
-            )
+            # 1. Load edge shards, fold any newly reserved paths, and compute sublinear weights.
+            reservedPairs = self._loadReservedPairs()
+            foldedKeys = 0
+            if reservedPairs:
+                con.execute(
+                    "CREATE TABLE reservedMap (fullKey VARCHAR, parentKey VARCHAR)"
+                )
+                con.executemany("INSERT INTO reservedMap VALUES (?, ?)", reservedPairs)
+                con.execute(
+                    f"""
+                    CREATE TABLE rawEdges AS
+                    SELECT srcKey, dstKey, linkCount, nofollowCount
+                    FROM read_parquet('{globPattern}')
+                    WHERE srcKey <> '' AND dstKey <> ''
+                    """
+                )
+                con.execute(
+                    """
+                    CREATE TABLE distinctKeys AS
+                    SELECT authorityKey FROM (
+                        SELECT srcKey AS authorityKey FROM rawEdges
+                        UNION
+                        SELECT dstKey AS authorityKey FROM rawEdges
+                    )
+                    """
+                )
+                con.execute(
+                    """
+                    CREATE TABLE keyFold AS
+                    SELECT
+                        k.authorityKey AS oldKey,
+                        COALESCE(r.parentKey, k.authorityKey) AS newKey
+                    FROM distinctKeys k
+                    LEFT JOIN (
+                        SELECT
+                            d.authorityKey,
+                            MIN(m.parentKey) AS parentKey
+                        FROM distinctKeys d
+                        JOIN reservedMap m
+                          ON d.authorityKey = m.fullKey
+                          OR starts_with(d.authorityKey, m.fullKey || '/')
+                        GROUP BY d.authorityKey
+                    ) r ON k.authorityKey = r.authorityKey
+                    """
+                )
+                foldedKeys = int(
+                    con.execute(
+                        "SELECT COUNT(*) FROM keyFold WHERE oldKey <> newKey"
+                    ).fetchone()[0]
+                )
+                con.execute(
+                    """
+                    CREATE TABLE rawAgg AS
+                    SELECT
+                        fs.newKey AS srcKey,
+                        fd.newKey AS dstKey,
+                        SUM(e.linkCount)::BIGINT AS linkCount,
+                        SUM(e.nofollowCount)::BIGINT AS nofollowCount,
+                        GREATEST(0::BIGINT, SUM(e.linkCount)::BIGINT - SUM(e.nofollowCount)::BIGINT) AS dofollowCount
+                    FROM rawEdges e
+                    JOIN keyFold fs ON e.srcKey = fs.oldKey
+                    JOIN keyFold fd ON e.dstKey = fd.oldKey
+                    WHERE fs.newKey <> fd.newKey
+                    GROUP BY 1, 2
+                    """
+                )
+                con.execute("DROP TABLE rawEdges")
+                con.execute("DROP TABLE distinctKeys")
+                con.execute("DROP TABLE keyFold")
+                con.execute("DROP TABLE reservedMap")
+            else:
+                con.execute(
+                    f"""
+                    CREATE TABLE rawAgg AS
+                    SELECT
+                        srcKey,
+                        dstKey,
+                        SUM(linkCount)::BIGINT AS linkCount,
+                        SUM(nofollowCount)::BIGINT AS nofollowCount,
+                        GREATEST(0::BIGINT, SUM(linkCount)::BIGINT - SUM(nofollowCount)::BIGINT) AS dofollowCount
+                    FROM read_parquet('{globPattern}')
+                    WHERE srcKey <> '' AND dstKey <> '' AND srcKey <> dstKey
+                    GROUP BY srcKey, dstKey
+                    """
+                )
             con.execute(
                 f"""
                 CREATE TABLE edges AS
@@ -163,6 +254,9 @@ class AuthorityRankScorer:
                     "iterations": 0,
                     "converged": True,
                     "l1Delta": 0.0,
+                    "foldedKeys": foldedKeys,
+                    "virtualOutFloor": self._virtualOutFloor,
+                    "inDegreeBlend": self._inDegreeBlend,
                     "elapsedSec": round(time.perf_counter() - t0, 3),
                     "outputPath": str(self._outputPath),
                     "top10": [],
@@ -170,12 +264,12 @@ class AuthorityRankScorer:
 
             con.execute(
                 """
-                CREATE TABLE edgeIds AS
+                CREATE TABLE rawEdgeIds AS
                 SELECT
                     s.nodeId AS srcId,
                     d.nodeId AS dstId,
                     e.dofollowCount,
-                    e.weight / SUM(e.weight) OVER (PARTITION BY s.nodeId) AS share
+                    e.weight
                 FROM edges e
                 JOIN nodes s ON e.srcKey = s.authorityKey
                 JOIN nodes d ON e.dstKey = d.authorityKey
@@ -186,11 +280,34 @@ class AuthorityRankScorer:
             con.execute(
                 """
                 CREATE TABLE outDeg AS
-                SELECT srcId AS nodeId, COUNT(*)::INTEGER AS outDegree
-                FROM edgeIds
+                SELECT
+                    srcId AS nodeId,
+                    COUNT(*)::INTEGER AS outDegree,
+                    SUM(weight) AS totalWeight
+                FROM rawEdgeIds
                 GROUP BY srcId
                 """
             )
+            # Apply virtual out-degree floor so partially crawled hubs cannot dump 100% of
+            # their authority onto a handful of links; unused share leaks to the dangling pool.
+            if self._virtualOutFloor > 0.0:
+                shareExpr = f"(e.weight / o.totalWeight) * LEAST(1.0, o.outDegree::DOUBLE / {self._virtualOutFloor})"
+            else:
+                shareExpr = "e.weight / o.totalWeight"
+            con.execute(
+                f"""
+                CREATE TABLE edgeIds AS
+                SELECT
+                    e.srcId,
+                    e.dstId,
+                    e.dofollowCount,
+                    {shareExpr} AS share
+                FROM rawEdgeIds e
+                JOIN outDeg o ON e.srcId = o.nodeId
+                """
+            )
+            con.execute("DROP TABLE rawEdgeIds")
+
             con.execute(
                 """
                 CREATE TABLE inStats AS
@@ -204,15 +321,21 @@ class AuthorityRankScorer:
             )
             con.execute(
                 """
-                CREATE TABLE dangling AS
-                SELECT n.nodeId
+                CREATE TABLE nodeLeak AS
+                SELECT
+                    n.nodeId,
+                    GREATEST(0.0, 1.0 - COALESCE(e.sumShare, 0.0)) AS leakShare
                 FROM nodes n
-                LEFT JOIN outDeg o ON n.nodeId = o.nodeId
-                WHERE o.nodeId IS NULL
+                LEFT JOIN (
+                    SELECT srcId AS nodeId, SUM(share) AS sumShare
+                    FROM edgeIds
+                    GROUP BY srcId
+                ) e ON n.nodeId = e.nodeId
+                WHERE GREATEST(0.0, 1.0 - COALESCE(e.sumShare, 0.0)) > 0.0
                 """
             )
 
-            # 3. Power iteration with dangling-mass redistribution.
+            # 3. Power iteration with dangling/leaked-mass redistribution.
             initRank = 1.0 / nodeCount
             con.execute(
                 f"CREATE TABLE ranks AS SELECT nodeId, {initRank}::DOUBLE AS rank FROM nodes"
@@ -228,9 +351,9 @@ class AuthorityRankScorer:
                 danglingMass = float(
                     con.execute(
                         """
-                        SELECT COALESCE(SUM(r.rank), 0.0)
+                        SELECT COALESCE(SUM(r.rank * l.leakShare), 0.0)
                         FROM ranks r
-                        JOIN dangling d ON r.nodeId = d.nodeId
+                        JOIN nodeLeak l ON r.nodeId = l.nodeId
                         """
                     ).fetchone()[0]
                 )
@@ -266,7 +389,34 @@ class AuthorityRankScorer:
                     converged = True
                     break
 
-            # 4. Normalize a human-readable 0..10 logScore alongside raw rankScore.
+            # 4. Optionally blend raw PageRank with LN(2 + inDegree) (strictly positive &
+            # monotonic for inDegree=0,1,2,...) and re-normalize so SUM(rankScore) = 1.0.
+            if self._inDegreeBlend:
+                con.execute(
+                    """
+                    CREATE TABLE finalRanks AS
+                    SELECT
+                        r.nodeId,
+                        (r.rank * LN(2.0 + COALESCE(i.inDegree, 0))) AS rawScore
+                    FROM ranks r
+                    LEFT JOIN inStats i ON r.nodeId = i.nodeId
+                    """
+                )
+                blendSum = float(
+                    con.execute("SELECT SUM(rawScore) FROM finalRanks").fetchone()[0]
+                )
+                normFactor = blendSum if blendSum > 0.0 else 1.0
+                con.execute("DROP TABLE ranks")
+                con.execute(
+                    f"""
+                    CREATE TABLE ranks AS
+                    SELECT nodeId, (rawScore / {normFactor})::DOUBLE AS rank
+                    FROM finalRanks
+                    """
+                )
+                con.execute("DROP TABLE finalRanks")
+
+            # 5. Normalize a human-readable 0..10 logScore alongside rankScore.
             minLog, maxLog = con.execute(
                 "SELECT MIN(LOG10(rank + 1e-12)), MAX(LOG10(rank + 1e-12)) FROM ranks"
             ).fetchone()
@@ -319,6 +469,9 @@ class AuthorityRankScorer:
             "iterations": iterations,
             "converged": converged,
             "l1Delta": round(l1Delta, 9),
+            "foldedKeys": foldedKeys,
+            "virtualOutFloor": self._virtualOutFloor,
+            "inDegreeBlend": self._inDegreeBlend,
             "elapsedSec": round(time.perf_counter() - t0, 3),
             "outputPath": str(self._outputPath),
             "top10": top10,

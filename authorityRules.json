@@ -127,8 +127,12 @@
   "reservedPaths": {
     "github.com": [
       "about",
+      "articles",
       "collections",
       "contact",
+      "credentials",
+      "customer-stories",
+      "en",
       "enterprise",
       "events",
       "explore",
@@ -138,17 +142,27 @@
       "marketplace",
       "new",
       "notifications",
+      "open-source",
       "orgs",
+      "partners",
+      "platform",
       "pricing",
       "pulls",
+      "resources",
       "search",
       "security",
       "settings",
       "signup",
       "site",
+      "site-policy",
+      "skills",
+      "solutions",
       "sponsors",
+      "team",
       "topics",
-      "trending"
+      "trending",
+      "trust-center",
+      "why-github"
     ],
     "huggingface.co": [
       "blog",
@@ -193,14 +207,20 @@
       "videos"
     ],
     "instagram.com": [
+      "about",
       "accounts",
       "direct",
       "explore",
+      "legal",
+      "linking",
       "p",
+      "popular",
+      "privacy",
       "reel",
       "reels",
       "stories",
-      "tv"
+      "tv",
+      "web"
     ],
     "vimeo.com": [
       "categories",

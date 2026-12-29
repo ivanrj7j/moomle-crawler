@@ -48,6 +48,9 @@ coverage.xml
 *_pb2.pyi
 *_pb2_grpc.py
 
+# Local PageRank Parquet artifacts
+/data/
+
 # =========================
 # Environment & secrets
 # =========================
