@@ -19,6 +19,7 @@ from src.monitors import (
     ResourceMonitor,
     SeaweedMonitor,
 )
+from src.tui import ExtractTUI
 from src.workers import (
     ExtractedStorageWorker,
     KafkaWorker,
@@ -28,6 +29,7 @@ from src.workers import (
 )
 
 reportInterval = 2.0
+tuiReportInterval = 0.7
 storagePollInterval = 6.0
 staleQueuedSec = 3600.0
 defaultExtractProcesses = max(1, (os.cpu_count() or 2) // 2)
@@ -183,18 +185,21 @@ async def runExtractLoop(
 async def runMarkProcessedLoop(
     extractedStorage: ExtractedStorageWorker,
     rawStatusWorker: PostgresStatusWorker,
+    urlExtractedWorker: PostgresStatusWorker,
     extractionMonitor: ExtractionMonitor,
     stats: dict[str, int],
 ) -> None:
-    """Drain uploaded ExtractedStorageWorker pointers and forward hashes to PostgresStatusWorker."""
+    """Drain uploaded ExtractedStorageWorker pointers and mark both raw_pages and urls extracted."""
     try:
         while True:
             pointer = await extractedStorage.outQueue.get()
             extractedStorage.outQueue.task_done()
             extractionMonitor.recordUploaded(pointer["rawBytes"], pointer["sizeBytes"])
             stats["uploaded"] += 1
-            if pointer.get("urlHash"):
-                await rawStatusWorker.markExtracted(pointer["urlHash"])
+            urlHash = pointer.get("urlHash")
+            if urlHash:
+                await rawStatusWorker.markExtracted(urlHash)
+                await urlExtractedWorker.markExtracted(urlHash)
     finally:
         # Drain any remaining items already sitting in outQueue before exiting.
         while True:
@@ -205,8 +210,10 @@ async def runMarkProcessedLoop(
             extractedStorage.outQueue.task_done()
             extractionMonitor.recordUploaded(pointer["rawBytes"], pointer["sizeBytes"])
             stats["uploaded"] += 1
-            if pointer.get("urlHash"):
-                await rawStatusWorker.markExtracted(pointer["urlHash"])
+            urlHash = pointer.get("urlHash")
+            if urlHash:
+                await rawStatusWorker.markExtracted(urlHash)
+                await urlExtractedWorker.markExtracted(urlHash)
 
 
 async def pollExternalMonitors(
@@ -214,12 +221,24 @@ async def pollExternalMonitors(
     seaweedMonitor: SeaweedMonitor,
     kafkaMonitor: KafkaMonitor,
     cache: dict,
+    tuiApp: ExtractTUI | None = None,
 ) -> None:
     """Periodically refresh Postgres raw_pages, SeaweedFS buckets, and Kafka lag snapshots."""
     while True:
-        cache["rawPages"] = await rawPagesMonitor.snapshot()
-        cache["seaweed"] = await seaweedMonitor.snapshotBuckets()
-        cache["kafka"] = await kafkaMonitor.snapshot()
+        rpSnap = await rawPagesMonitor.snapshot()
+        swSnap = await seaweedMonitor.snapshotBuckets()
+        kfkSnap = await kafkaMonitor.snapshot()
+        cache["rawPages"] = rpSnap
+        cache["seaweed"] = swSnap
+        cache["kafka"] = kfkSnap
+        if tuiApp is not None:
+            tuiApp.updateStorage(
+                {
+                    "dbCounts": rpSnap.get("counts", {}),
+                    "seaweedBuckets": swSnap,
+                    "kafka": kfkSnap,
+                }
+            )
         await asyncio.sleep(storagePollInterval)
 
 
@@ -230,13 +249,20 @@ async def reportProgress(
     stats: dict[str, int],
     logger: Logger,
     limit: int | None,
+    rawStatusWorker: PostgresStatusWorker,
+    objectDeleter: ObjectDeleterWorker | None,
+    processes: int,
+    extractConcurrency: int,
+    tuiApp: ExtractTUI | None = None,
 ) -> None:
-    """Print and log a compact --no-tui style telemetry line every reportInterval seconds."""
+    """Update TUI (0.7s) or print compact --no-tui telemetry lines (2.0s) and log them."""
     targetStr = str(limit) if limit is not None else "inf"
+    interval = tuiReportInterval if tuiApp is not None else reportInterval
     firstTick = True
+    lastLogAt = 0.0
     while True:
         if not firstTick:
-            await asyncio.sleep(reportInterval)
+            await asyncio.sleep(interval)
         firstTick = False
 
         snap = resourceMonitor.snapshot()
@@ -257,6 +283,31 @@ async def reportProgress(
         swParsed = sw.get(config.S3_PARSED_BUCKET, {})
         kfk = (externalCache.get("kafka") or {}).get("topics", {})
         kfkRaw = kfk.get(config.KAFKA_RAW_PAGES_TOPIC, {})
+
+        if tuiApp is not None:
+            tuiApp.updateMetrics(
+                {
+                    "snap": snap,
+                    "extract": es,
+                    "stats": stats,
+                    "external": externalCache,
+                    "marked": rawStatusWorker.completed,
+                    "markQueue": rawStatusWorker.inQueue.qsize(),
+                    "deleted": objectDeleter.deleted
+                    if objectDeleter is not None
+                    else 0,
+                    "deleteErrors": objectDeleter.errors
+                    if objectDeleter is not None
+                    else 0,
+                    "processes": processes,
+                    "extractConc": extractConcurrency,
+                }
+            )
+
+        now = time.monotonic()
+        if tuiApp is not None and (now - lastLogAt) < reportInterval:
+            continue
+        lastLogAt = now
 
         delPart = (
             f"DelW: {delW['busyCount']}/{delW['concurrency']} (q={delW['inQueue']}, {delW['completedRate']:5.1f}/s) | "
@@ -280,7 +331,15 @@ async def reportProgress(
             f"ParsedS3: {swParsed.get('objectCount', 0):,} ({_fmtMb(swParsed.get('sizeBytes', 0))}) | "
             f"Qual: noidx={q['noindex']} empty={q['emptyBody']} thin={q['thinPages']} err={errs}"
         )
-        print(line)
+        if tuiApp is None:
+            print(line)
+        else:
+            tuiApp.addEvent(
+                f"[#8c7d76][{snap['elapsedSec']:6.1f}s][/] "
+                f"ext=[#ff2800]{stats['extracted']:,}[/] ([#ffd000]{es['pagesPerSec']:.1f}/s[/]) | "
+                f"dec={decW['completedRate']:.1f}/s | put={putW['completedRate']:.1f}/s | "
+                f"sys={cpu['systemPct']:.0f}% | lag={loopInfo['lagMaxMs']:.1f}ms | err={errs}"
+            )
         await logger.log(line, source="monitor")
 
 
@@ -293,10 +352,17 @@ async def runExtraction(
     deleteConcurrency: int = config.S3_DELETE_CONCURRENCY,
     keepRaw: bool = False,
     processes: int = defaultExtractProcesses,
+    tuiApp: ExtractTUI | None = None,
 ) -> None:
     """Run the standalone raw-pages extraction pipeline until limit or Ctrl+C."""
-    stopEvent = asyncio.Event()
+    stopEvent = tuiApp.stopEvent if tuiApp is not None else asyncio.Event()
     loop = asyncio.get_running_loop()
+
+    def _emit(message: str, eventMarkup: str | None = None) -> None:
+        if tuiApp is None:
+            print(message)
+        else:
+            tuiApp.addEvent(eventMarkup if eventMarkup is not None else message)
 
     def _handleSigint(signum, frame) -> None:
         if not stopEvent.is_set():
@@ -307,8 +373,10 @@ async def runExtraction(
         else:
             raise KeyboardInterrupt
 
-    prevSigint = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGINT, _handleSigint)
+    prevSigint = None
+    if tuiApp is None:
+        prevSigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _handleSigint)
 
     logger = Logger(logPath="extract.log", flushSize=100)
     context = Context(logger=logger)
@@ -328,6 +396,10 @@ async def runExtraction(
         mode="extracted",
         pool=pool,
         onUpdated=objectDeleter.deleteKeys if objectDeleter is not None else None,
+    )
+    urlExtractedWorker = PostgresStatusWorker(
+        mode="url_extracted",
+        pool=pool,
     )
     extractor = PageContentExtractor()
     executor: Executor
@@ -369,7 +441,7 @@ async def runExtraction(
                 status = await conn.execute(_REQUEUE_STALE_SQL, staleQueuedSec)
             requeued = int(status.rsplit(" ", 1)[-1]) if status else 0
             msg = f"Requeued {requeued:,} stale raw_pages rows back to 'stored' (older than {staleQueuedSec:.0f}s)"
-            print(msg)
+            _emit(msg, f"[#ffd000]BOOT[/] {msg}")
             await logger.log(msg, source="extract")
         else:
             rpSnap = await rawPagesMonitor.snapshot()
@@ -379,10 +451,14 @@ async def runExtraction(
                     f"for up to {rpSnap['oldestQueuedAgeSec'] / 3600:.1f}h "
                     "(re-run with --requeue-stale to move expired rows back to 'stored')"
                 )
-                print(warn)
+                _emit(warn, f"[#ffd000]WARN[/] {warn}")
                 await logger.log(warn, level="WARNING", source="extract")
 
         targetStr = str(limit) if limit is not None else "inf"
+        if tuiApp is not None:
+            tuiApp.addEvent(
+                "[#ffd000]BOOT[/] Connecting to PostgreSQL, SeaweedFS, and Kafka..."
+            )
         await logger.log(
             f"Extraction starting (limit={targetStr}, extractConc={extractConcurrency}, "
             f"processes={processes}, decompressConc={decompressConcurrency}, "
@@ -399,12 +475,31 @@ async def runExtraction(
         await decompressor.start(context)
         await extractedStorage.start(context)
         await rawStatusWorker.start(context)
+        await urlExtractedWorker.start(context)
         if objectDeleter is not None:
             await objectDeleter.start(context)
+        if tuiApp is not None:
+            tuiApp.setStatus("LIVE", "live")
+            tuiApp.addEvent(
+                f"[#ff2800]LIVE[/] All workers started "
+                f"(proc={processes}, ext={extractConcurrency}, dec={decompressConcurrency}, "
+                f"put={uploadConcurrency}, del={0 if keepRaw else deleteConcurrency})"
+            )
 
-        externalCache["rawPages"] = await rawPagesMonitor.snapshot()
-        externalCache["seaweed"] = await seaweedMonitor.snapshotBuckets()
-        externalCache["kafka"] = await kafkaMonitor.snapshot()
+        rpInit = await rawPagesMonitor.snapshot()
+        swInit = await seaweedMonitor.snapshotBuckets()
+        kfkInit = await kafkaMonitor.snapshot()
+        externalCache["rawPages"] = rpInit
+        externalCache["seaweed"] = swInit
+        externalCache["kafka"] = kfkInit
+        if tuiApp is not None:
+            tuiApp.updateStorage(
+                {
+                    "dbCounts": rpInit.get("counts", {}),
+                    "seaweedBuckets": swInit,
+                    "kafka": kfkInit,
+                }
+            )
 
         extractTasks = [
             asyncio.create_task(
@@ -427,13 +522,18 @@ async def runExtraction(
             runMarkProcessedLoop(
                 extractedStorage,
                 rawStatusWorker,
+                urlExtractedWorker,
                 extractionMonitor,
                 stats,
             )
         )
         extPollTask = asyncio.create_task(
             pollExternalMonitors(
-                rawPagesMonitor, seaweedMonitor, kafkaMonitor, externalCache
+                rawPagesMonitor,
+                seaweedMonitor,
+                kafkaMonitor,
+                externalCache,
+                tuiApp=tuiApp,
             )
         )
         reporterTask = asyncio.create_task(
@@ -444,14 +544,22 @@ async def runExtraction(
                 stats,
                 logger,
                 limit,
+                rawStatusWorker,
+                objectDeleter,
+                processes,
+                extractConcurrency,
+                tuiApp=tuiApp,
             )
         )
 
         while not stopEvent.is_set() and (limit is None or stats["extracted"] < limit):
             await asyncio.sleep(0.1)
     finally:
-        signal.signal(signal.SIGINT, prevSigint)
+        if prevSigint is not None:
+            signal.signal(signal.SIGINT, prevSigint)
         stopEvent.set()
+        if tuiApp is not None:
+            tuiApp.setStatus("DRAINING", "draining")
 
         for task in (reporterTask, extPollTask):
             if task is not None:
@@ -462,7 +570,7 @@ async def runExtraction(
         )
 
         drainMsg = f"Draining extraction pipeline ({stats['extracted']:,} extracted)..."
-        print(drainMsg)
+        _emit(drainMsg, f"[#ffd000]DRAIN[/] {drainMsg}")
         await decompressor.stop()
         if extractTasks:
             await asyncio.gather(*extractTasks, return_exceptions=True)
@@ -473,6 +581,7 @@ async def runExtraction(
             await asyncio.gather(markTask, return_exceptions=True)
         # Flush status updates before stopping deleter so returned blob_keys are drained.
         await rawStatusWorker.stop()
+        await urlExtractedWorker.stop()
         if objectDeleter is not None:
             await objectDeleter.stop()
         await refiller.stop()
@@ -507,7 +616,8 @@ async def runExtraction(
         summaryLine = (
             f"Extracted: {stats['extracted']:,}/{str(limit) if limit is not None else 'inf'} "
             f"in {elapsed:.2f}s ({stats['extracted'] / elapsed if elapsed > 0 else 0.0:.2f} pages/sec) | "
-            f"Uploaded: {stats['uploaded']:,} | Marked processed: {rawStatusWorker.completed:,}"
+            f"Uploaded: {stats['uploaded']:,} | Marked processed: {rawStatusWorker.completed:,} "
+            f"(urls extracted: {urlExtractedWorker.completed:,})"
             f"{deletedSummary}"
         )
         bytesLine = (
@@ -535,8 +645,47 @@ async def runExtraction(
             f"Postgres raw_pages={finalRp.get('total', 0):,}"
             + (f" ({rpBreak})" if rpBreak else "")
         )
+        if tuiApp is not None:
+            externalCache["rawPages"] = finalRp
+            externalCache["seaweed"] = finalSw
+            externalCache["kafka"] = finalKfk
+            tuiApp.updateMetrics(
+                {
+                    "snap": finalRes,
+                    "extract": finalExt,
+                    "stats": stats,
+                    "external": externalCache,
+                    "marked": rawStatusWorker.completed,
+                    "markQueue": rawStatusWorker.inQueue.qsize(),
+                    "deleted": objectDeleter.deleted
+                    if objectDeleter is not None
+                    else 0,
+                    "deleteErrors": objectDeleter.errors
+                    if objectDeleter is not None
+                    else 0,
+                    "processes": processes,
+                    "extractConc": extractConcurrency,
+                    "overall": {
+                        "totalElapsed": elapsed,
+                        "extractRate": stats["extracted"] / elapsed
+                        if elapsed > 0
+                        else 0.0,
+                    },
+                }
+            )
+            tuiApp.updateStorage(
+                {
+                    "dbCounts": rpCounts,
+                    "seaweedBuckets": finalSw,
+                    "kafka": finalKfk,
+                }
+            )
+            tuiApp.setStatus("COMPLETE", "complete")
         for line in (summaryLine, bytesLine, qualityLine, resLine, storageLine):
-            print(line)
+            if tuiApp is None:
+                print(line)
+            else:
+                tuiApp.addEvent(f"[#ffd000]DONE[/] {line}")
             await logger.log(line, source="monitor")
         await logger.close()
 
@@ -590,6 +739,12 @@ def main() -> None:
         default=defaultExtractProcesses,
         help=f"ProcessPoolExecutor worker processes for extraction (0 = ThreadPoolExecutor, default: {defaultExtractProcesses})",
     )
+    cli.add_argument(
+        "--tui",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Show the interactive terminal UI (use --no-tui for plain console logs)",
+    )
     args = cli.parse_args()
     if args.limit is not None and args.limit <= 0:
         cli.error("--limit must be a positive integer")
@@ -603,18 +758,41 @@ def main() -> None:
     if args.processes < 0:
         cli.error("--processes must be >= 0")
 
-    asyncio.run(
-        runExtraction(
-            limit=args.limit,
-            requeueStale=args.requeue_stale,
-            extractConcurrency=args.extract_conc,
-            decompressConcurrency=args.decompress_conc,
-            uploadConcurrency=args.upload_conc,
-            deleteConcurrency=args.delete_conc,
-            keepRaw=args.keep_raw,
-            processes=args.processes,
+    if args.tui:
+        runLabel = (
+            f"p{args.processes}-d{args.decompress_conc}-u{args.upload_conc}"
+            if args.processes > 0
+            else f"t{args.extract_conc}-d{args.decompress_conc}-u{args.upload_conc}"
         )
-    )
+
+        async def _runner(app: ExtractTUI) -> None:
+            await runExtraction(
+                limit=args.limit,
+                requeueStale=args.requeue_stale,
+                extractConcurrency=args.extract_conc,
+                decompressConcurrency=args.decompress_conc,
+                uploadConcurrency=args.upload_conc,
+                deleteConcurrency=args.delete_conc,
+                keepRaw=args.keep_raw,
+                processes=args.processes,
+                tuiApp=app,
+            )
+
+        app = ExtractTUI(runLabel=runLabel, target=args.limit, extractRunner=_runner)
+        app.run()
+    else:
+        asyncio.run(
+            runExtraction(
+                limit=args.limit,
+                requeueStale=args.requeue_stale,
+                extractConcurrency=args.extract_conc,
+                decompressConcurrency=args.decompress_conc,
+                uploadConcurrency=args.upload_conc,
+                deleteConcurrency=args.delete_conc,
+                keepRaw=args.keep_raw,
+                processes=args.processes,
+            )
+        )
 
 
 if __name__ == "__main__":

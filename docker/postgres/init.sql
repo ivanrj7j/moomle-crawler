@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS urls (
     url             TEXT NOT NULL,
     host            TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'pending'
-                        CHECK (status IN ('pending', 'queued', 'crawled', 'failed')),
+                        CHECK (status IN ('pending', 'queued', 'crawled', 'extracted', 'failed')),
     priority        SMALLINT NOT NULL DEFAULT 0,
     discovered_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     queued_at       TIMESTAMPTZ,

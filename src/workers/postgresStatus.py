@@ -15,7 +15,7 @@ from .worker import Worker
 if TYPE_CHECKING:
     from ..context import Context
 
-StatusMode = Literal["crawled", "extracted"]
+StatusMode = Literal["crawled", "extracted", "url_extracted"]
 
 _MARK_CRAWLED_SQL = """
     UPDATE urls
@@ -28,6 +28,12 @@ _MARK_EXTRACTED_SQL = """
     SET status = 'processed', processed_at = now()
     WHERE url_hash = ANY($1::bytea[])
     RETURNING blob_key
+"""
+
+_MARK_URL_EXTRACTED_SQL = """
+    UPDATE urls
+    SET status = 'extracted'
+    WHERE url_hash = ANY($1::bytea[])
 """
 
 
@@ -58,8 +64,18 @@ def _modeDefaults(
             "raw-status",
             True,
         )
+    if mode == "url_extracted":
+        return (
+            _MARK_URL_EXTRACTED_SQL,
+            config.POSTGRES_MARK_CRAWLED_BATCH_SIZE,
+            config.RAW_PAGE_META_FLUSH_INTERVAL,
+            "extracted (urls)",
+            "urls-extracted",
+            False,
+        )
     raise ValueError(
-        f"Invalid PostgresStatusWorker mode {mode!r}; expected 'crawled' or 'extracted'"
+        f"Invalid PostgresStatusWorker mode {mode!r}; "
+        "expected 'crawled', 'extracted', or 'url_extracted'"
     )
 
 

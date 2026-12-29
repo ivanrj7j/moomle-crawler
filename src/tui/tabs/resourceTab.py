@@ -18,18 +18,35 @@ def _formatBytes(numBytes: int) -> str:
     return f"{numBytes} B"
 
 
+_DEFAULT_DB_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("pending", "PENDING  ", "#ffd000"),
+    ("queued", "QUEUED   ", "#f4f1ea"),
+    ("crawled", "CRAWLED  ", "#ff2800"),
+    ("extracted", "EXTRACTED", "#ffd000"),
+    ("failed", "FAILED   ", "#ff2800"),
+)
+
+
 class ResourceTab(Horizontal):
     """Two-column resource monitor: live 2x2 graphs on the left, DB/SeaweedFS/Kafka stats on the right."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        dbTitle: str = "DATABASE (URLS)",
+        dbFields: tuple[tuple[str, str, str], ...] | None = None,
+    ):
         """Initialize graph widgets and right-column storage/queue readouts."""
         super().__init__(id="res-root")
+        self._dbTitle = dbTitle
+        self._dbFields = dbFields if dbFields is not None else _DEFAULT_DB_FIELDS
         self._cpuGraph: BrailleGraph | None = None
         self._memGraph: BrailleGraph | None = None
         self._netGraph: BrailleGraph | None = None
         self._diskGraph: BrailleGraph | None = None
         self._dbLines: dict[str, Static] = {}
+        self._s3Container: Vertical | None = None
         self._s3Lines: dict[str, Static] = {}
+        self._s3Placeholder: Static | None = None
         self._kafkaContainer: Vertical | None = None
         self._kafkaLines: dict[str, Static] = {}
         self._kafkaPlaceholder: Static | None = None
@@ -77,31 +94,26 @@ class ResourceTab(Horizontal):
 
         with Vertical(id="res-right"):
             with Vertical(classes="side-panel"):
-                yield Static("DATABASE (URLS)", classes="panel-title")
-                for key, label in (
-                    ("pending", "PENDING"),
-                    ("queued", "QUEUED "),
-                    ("crawled", "CRAWLED"),
-                    ("done", "DONE   "),
-                    ("failed", "FAILED "),
-                    ("total", "TOTAL  "),
-                ):
+                yield Static(self._dbTitle, classes="panel-title")
+                for key, label, _ in self._dbFields:
                     w = Static(f"[#8c7d76]{label} :[/] --", classes="kv-line")
                     self._dbLines[key] = w
                     yield w
+                totalLabel = f"{'TOTAL':<{len(self._dbFields[0][1])}}"
+                totalWidget = Static(
+                    f"[#8c7d76]{totalLabel} :[/] --", classes="kv-line"
+                )
+                self._dbLines["total"] = totalWidget
+                yield totalWidget
 
             with Vertical(classes="side-panel yellow"):
                 yield Static("SEAWEEDFS", classes="panel-title")
-                for key, label in (
-                    ("bucket", "BUCKET   "),
-                    ("objects", "OBJECTS  "),
-                    ("size", "USED SIZE"),
-                    ("alloc", "ALLOCATED"),
-                    ("volumes", "VOLUMES  "),
-                ):
-                    w = Static(f"[#8c7d76]{label} :[/] --", classes="kv-line")
-                    self._s3Lines[key] = w
-                    yield w
+                self._s3Container = Vertical(id="s3-buckets-list")
+                with self._s3Container:
+                    self._s3Placeholder = Static(
+                        "[#8c7d76]waiting for poll...[/]", classes="kv-line"
+                    )
+                    yield self._s3Placeholder
 
             with Vertical(classes="side-panel"):
                 yield Static("KAFKA TOPICS", classes="panel-title")
@@ -148,59 +160,87 @@ class ResourceTab(Horizontal):
         if self._diskGraph is not None:
             self._diskGraph.setReadout("[#8c7d76]--[/]")
 
+    def _setS3Line(self, key: str, text: str) -> None:
+        """Create or update a line inside the SEAWEEDFS side panel."""
+        if self._s3Container is None:
+            return
+        if key not in self._s3Lines:
+            widget = Static(text, classes="kv-line")
+            self._s3Lines[key] = widget
+            self._s3Container.mount(widget)
+        else:
+            self._s3Lines[key].update(text)
+
     def updateStorage(self, payload: dict) -> None:
-        """Refresh Postgres URL statuses, SeaweedFS bucket stats, and Kafka topic message counts."""
+        """Refresh Postgres statuses, SeaweedFS bucket stats, and Kafka topic message counts."""
         dbCounts: dict[str, int] = payload.get("dbCounts", {})
-        pending = dbCounts.get("pending", 0)
-        queued = dbCounts.get("queued", 0)
-        crawled = dbCounts.get("crawled", 0)
-        done = dbCounts.get("done", 0)
-        failed = dbCounts.get("failed", 0)
         total = sum(dbCounts.values())
 
         if self._dbLines:
-            self._dbLines["pending"].update(
-                f"[#8c7d76]PENDING :[/] [#ffd000][bold]{pending:,}[/][/]"
+            for key, label, color in self._dbFields:
+                count = dbCounts.get(key, 0)
+                if key == "failed" and not count:
+                    valMarkup = f"[#e6dfd9]{count:,}[/]"
+                else:
+                    valMarkup = f"[{color}][bold]{count:,}[/][/]"
+                self._dbLines[key].update(f"[#8c7d76]{label} :[/] {valMarkup}")
+            totalLabel = f"{'TOTAL':<{len(self._dbFields[0][1])}}"
+            self._dbLines["total"].update(
+                f"[#8c7d76]{totalLabel} :[/] [bold]{total:,}[/]"
             )
-            self._dbLines["queued"].update(f"[#8c7d76]QUEUED  :[/] [bold]{queued:,}[/]")
-            self._dbLines["crawled"].update(
-                f"[#8c7d76]CRAWLED :[/] [#ff2800][bold]{crawled:,}[/][/]"
-            )
-            self._dbLines["done"].update(
-                f"[#8c7d76]DONE    :[/] [#ffd000][bold]{done:,}[/][/]"
-            )
-            self._dbLines["failed"].update(
-                f"[#8c7d76]FAILED  :[/] [{'#ff2800' if failed else '#e6dfd9'}]{failed:,}[/]"
-            )
-            self._dbLines["total"].update(f"[#8c7d76]TOTAL   :[/] [bold]{total:,}[/]")
 
-        s3 = payload.get("seaweed")
-        if s3 and self._s3Lines:
+        s3Buckets: dict[str, dict] | None = payload.get("seaweedBuckets")
+        s3: dict | None = payload.get("seaweed")
+        if s3Buckets and self._s3Container is not None:
+            if self._s3Placeholder is not None:
+                self._s3Placeholder.display = False
+            for name, st in s3Buckets.items():
+                if st.get("error"):
+                    self._setS3Line(
+                        name, f"[#8c7d76]{name:<14}:[/] [#ff2800]{st['error']}[/]"
+                    )
+                else:
+                    delSuffix = (
+                        f" ({st['deletedCount']:,} del)"
+                        if st.get("deletedCount")
+                        else ""
+                    )
+                    self._setS3Line(
+                        name,
+                        f"[#8c7d76]{name:<14}:[/] [#ffd000][bold]{st['objectCount']:,}[/][/] "
+                        f"[#ff2800]{_formatBytes(st['sizeBytes'])}[/] "
+                        f"[#8c7d76]v={st['volumeCount']}{delSuffix}[/]",
+                    )
+        elif s3 and self._s3Container is not None:
+            if self._s3Placeholder is not None:
+                self._s3Placeholder.display = False
             if s3.get("error"):
-                self._s3Lines["bucket"].update(
-                    f"[#8c7d76]BUCKET    :[/] {s3['bucket']}"
-                )
-                self._s3Lines["objects"].update(
-                    f"[#8c7d76]OBJECTS   :[/] [#ff2800]{s3['error']}[/]"
+                self._setS3Line("bucket", f"[#8c7d76]BUCKET    :[/] {s3['bucket']}")
+                self._setS3Line(
+                    "objects", f"[#8c7d76]OBJECTS   :[/] [#ff2800]{s3['error']}[/]"
                 )
             else:
-                self._s3Lines["bucket"].update(
-                    f"[#8c7d76]BUCKET    :[/] [bold]{s3['bucket']}[/]"
+                self._setS3Line(
+                    "bucket", f"[#8c7d76]BUCKET    :[/] [bold]{s3['bucket']}[/]"
                 )
-                self._s3Lines["objects"].update(
-                    f"[#8c7d76]OBJECTS   :[/] [#ffd000][bold]{s3['objectCount']:,}[/][/]"
+                self._setS3Line(
+                    "objects",
+                    f"[#8c7d76]OBJECTS   :[/] [#ffd000][bold]{s3['objectCount']:,}[/][/]",
                 )
-                self._s3Lines["size"].update(
-                    f"[#8c7d76]USED SIZE :[/] [#ff2800][bold]{_formatBytes(s3['sizeBytes'])}[/][/]"
+                self._setS3Line(
+                    "size",
+                    f"[#8c7d76]USED SIZE :[/] [#ff2800][bold]{_formatBytes(s3['sizeBytes'])}[/][/]",
                 )
-                self._s3Lines["alloc"].update(
-                    f"[#8c7d76]ALLOCATED :[/] {_formatBytes(s3['allocatedBytes'])}"
+                self._setS3Line(
+                    "alloc",
+                    f"[#8c7d76]ALLOCATED :[/] {_formatBytes(s3['allocatedBytes'])}",
                 )
                 delSuffix = (
                     f" ({s3['deletedCount']:,} del)" if s3.get("deletedCount") else ""
                 )
-                self._s3Lines["volumes"].update(
-                    f"[#8c7d76]VOLUMES   :[/] {s3['volumeCount']}{delSuffix}"
+                self._setS3Line(
+                    "volumes",
+                    f"[#8c7d76]VOLUMES   :[/] {s3['volumeCount']}{delSuffix}",
                 )
 
         kafka = payload.get("kafka")
@@ -220,9 +260,11 @@ class ResourceTab(Horizontal):
                     self._kafkaLines.pop("_error").remove()
                 topics: dict[str, dict] = kafka.get("topics", {})
                 for name, info in topics.items():
+                    lag = info.get("lag")
+                    lagPart = f" lag={lag:,}" if lag is not None else ""
                     text = (
                         f"[#8c7d76]{name:<16}:[/] [#ffd000][bold]{info['messages']:,}[/][/] "
-                        f"[#8c7d76](p={info['partitions']})[/]"
+                        f"[#8c7d76](p={info['partitions']}{lagPart})[/]"
                     )
                     if name not in self._kafkaLines:
                         widget = Static(text, classes="kv-line")
