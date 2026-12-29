@@ -57,7 +57,9 @@ class ExtractedStorageWorker(Worker):
         self._secretKey = secretKey
         self._compressionLevel = compressionLevel
 
-        self.inQueue: asyncio.Queue[ExtractedPage] = asyncio.Queue(maxsize=bufferSize)
+        self.inQueue: asyncio.Queue[ExtractedPage | dict] = asyncio.Queue(
+            maxsize=bufferSize
+        )
         self.outQueue: asyncio.Queue[dict] = asyncio.Queue(maxsize=bufferSize)
         self.bytesRaw = 0
         self.bytesUploaded = 0
@@ -110,6 +112,23 @@ class ExtractedStorageWorker(Worker):
         """Enqueue a Protobuf ExtractedPage for compression and upload to SeaweedFS."""
         await self.inQueue.put(page)
 
+    async def postCompressed(
+        self,
+        urlHashHex: str,
+        url: str,
+        compressed: bytes,
+        rawBytes: int,
+    ) -> None:
+        """Enqueue an already serialized and zstd-compressed Protobuf payload for S3 upload."""
+        await self.inQueue.put(
+            {
+                "urlHash": urlHashHex,
+                "url": url,
+                "compressed": compressed,
+                "rawBytes": rawBytes,
+            }
+        )
+
     async def getPage(self, blobKey: str) -> ExtractedPage:
         """Fetch, decompress, and decode a stored ExtractedPage from SeaweedFS."""
         if self._store is None:
@@ -124,25 +143,30 @@ class ExtractedStorageWorker(Worker):
         return await asyncio.to_thread(_decompressAndDecode, compressed)
 
     async def _process(self, workerID: int):
-        """Serialize, zstd-compress, upload to SeaweedFS, and emit a lightweight pointer to outQueue."""
+        """Upload pre-compressed payloads directly or serialize/compress ExtractedPage messages first."""
         loop = asyncio.get_running_loop()
         while True:
-            page = await self.inQueue.get()
-            url = page.url
+            item = await self.inQueue.get()
+            isPrecompressed = isinstance(item, dict)
+            url = item["url"] if isPrecompressed else item.url
             startedAt = self._markBusy(workerID, url)
             cpuDelta = 0.0
             hadError = False
             try:
                 assert self._store is not None
-                urlHashHex = bytes(page.urlHash).hex()
+                if isPrecompressed:
+                    urlHashHex = item["urlHash"]
+                    compressed = item["compressed"]
+                    rawLen = item["rawBytes"]
+                else:
+                    urlHashHex = bytes(item.urlHash).hex()
+                    compressed, rawLen, cpuDelta = await loop.run_in_executor(
+                        self._executor,
+                        _encodeAndCompress,
+                        item,
+                        self._compressionLevel,
+                    )
                 blobKey = f"docs/{urlHashHex}.pb.zst"
-
-                compressed, rawLen, cpuDelta = await loop.run_in_executor(
-                    self._executor,
-                    _encodeAndCompress,
-                    page,
-                    self._compressionLevel,
-                )
                 await obs.put_async(self._store, blobKey, compressed)
                 self.bytesRaw += rawLen
                 self.bytesUploaded += len(compressed)

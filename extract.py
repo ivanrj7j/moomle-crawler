@@ -6,12 +6,12 @@ import time
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 
 import asyncpg
+from compression import zstd
 
 import src.config as config
 from src.context import Context
 from src.extractor import PageContentExtractor
 from src.logger import Logger
-from src.models import ExtractedPage
 from src.monitors import (
     ExtractionMonitor,
     KafkaMonitor,
@@ -63,15 +63,37 @@ def _extractPage(
 
 
 def _extractPageBytes(
-    html: str,
+    compressedHtml: bytes,
     url: str,
     urlHash: bytes,
-) -> tuple[bytes, float]:
-    """Run extraction inside a worker process and return (serializedProto, elapsedMs)."""
+    compressionLevel: int,
+) -> tuple[bytes, int, int, float, tuple[bool, bool, int, float, bool, int, int, int]]:
+    """Decompress, extract, serialize, and zstd-compress inside a worker process."""
     assert _PROCESS_EXTRACTOR is not None
     t0 = time.perf_counter()
+    rawHtml = zstd.decompress(compressedHtml)
+    html = rawHtml.decode("utf-8", errors="ignore")
     page = _PROCESS_EXTRACTOR.extract(html, url, urlHash=urlHash)
-    return page.SerializeToString(), (time.perf_counter() - t0) * 1000.0
+    protoRaw = page.SerializeToString()
+    protoCompressed = zstd.compress(protoRaw, level=compressionLevel)
+    links = page.outboundLinks
+    summary = (
+        page.metadata.noindex,
+        page.metadata.nofollow,
+        page.wordCount,
+        page.textToHtmlRatio,
+        bool(page.jsonLd),
+        len(links),
+        sum(1 for link in links if link.isInternal),
+        sum(1 for link in links if link.nofollow),
+    )
+    return (
+        protoCompressed,
+        len(protoRaw),
+        len(rawHtml),
+        (time.perf_counter() - t0) * 1000.0,
+        summary,
+    )
 
 
 def _fmtMb(numBytes: int) -> str:
@@ -99,22 +121,44 @@ async def runExtractLoop(
         except TimeoutError:
             continue
         decompressor.outQueue.task_done()
-        extractionMonitor.recordDecompressed(
-            item["size_bytes"], len(item["html"].encode("utf-8", errors="ignore"))
-        )
         urlHashHex = item.get("url_hash", "")
         urlHashBytes = bytes.fromhex(urlHashHex) if urlHashHex else b""
         try:
             if useProcesses:
-                rawBytes, extMs = await loop.run_in_executor(
+                (
+                    protoCompressed,
+                    protoRawLen,
+                    htmlRawLen,
+                    extMs,
+                    summary,
+                ) = await loop.run_in_executor(
                     executor,
                     _extractPageBytes,
-                    item["html"],
+                    item["compressed"],
                     item["url"],
                     urlHashBytes,
+                    config.COMPRESSION_LEVEL,
                 )
-                page = ExtractedPage.FromString(rawBytes)
+                extractionMonitor.recordDecompressed(item["size_bytes"], htmlRawLen)
+                extractionMonitor.recordStage("extract", extMs)
+                extractionMonitor.recordPageSummary(
+                    noindex=summary[0],
+                    nofollow=summary[1],
+                    wordCount=summary[2],
+                    textToHtmlRatio=summary[3],
+                    hasJsonLd=summary[4],
+                    totalLinks=summary[5],
+                    internalLinks=summary[6],
+                    nofollowLinks=summary[7],
+                )
+                await extractedStorage.postCompressed(
+                    urlHashHex, item["url"], protoCompressed, protoRawLen
+                )
             else:
+                extractionMonitor.recordDecompressed(
+                    item["size_bytes"],
+                    len(item["html"].encode("utf-8", errors="ignore")),
+                )
                 page, extMs = await loop.run_in_executor(
                     executor,
                     _extractPage,
@@ -123,9 +167,9 @@ async def runExtractLoop(
                     item["url"],
                     urlHashBytes,
                 )
-            extractionMonitor.recordStage("extract", extMs)
-            extractionMonitor.recordPage(page)
-            await extractedStorage.postPage(page)
+                extractionMonitor.recordStage("extract", extMs)
+                extractionMonitor.recordPage(page)
+                await extractedStorage.postPage(page)
             stats["extracted"] += 1
         except Exception as error:
             extractionMonitor.recordError("extract")
@@ -270,8 +314,12 @@ async def runExtraction(
     context = Context(logger=logger)
     pool = await asyncpg.create_pool(dsn=config.DATABASE_URL, min_size=1, max_size=4)
 
+    useProcesses = processes > 0
     refiller = KafkaWorker(mode="raw_pages")
-    decompressor = RawPageDecompressorWorker(concurrency=decompressConcurrency)
+    decompressor = RawPageDecompressorWorker(
+        concurrency=decompressConcurrency,
+        rawOnly=useProcesses,
+    )
     extractedStorage = ExtractedStorageWorker(concurrency=uploadConcurrency)
     objectDeleter = (
         None if keepRaw else ObjectDeleterWorker(concurrency=deleteConcurrency)
@@ -282,7 +330,6 @@ async def runExtraction(
         onUpdated=objectDeleter.deleteKeys if objectDeleter is not None else None,
     )
     extractor = PageContentExtractor()
-    useProcesses = processes > 0
     executor: Executor
     if useProcesses:
         executor = ProcessPoolExecutor(

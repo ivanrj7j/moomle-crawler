@@ -70,29 +70,52 @@ class ExtractionMonitor:
 
     def recordPage(self, page: ExtractedPage) -> None:
         """Accumulate quality, structure, robots, and link-yield metrics from an ExtractedPage."""
+        links = page.outboundLinks
+        internalLinks = sum(1 for link in links if link.isInternal)
+        nofollowLinks = sum(1 for link in links if link.nofollow)
+        self.recordPageSummary(
+            noindex=page.metadata.noindex,
+            nofollow=page.metadata.nofollow,
+            wordCount=page.wordCount,
+            textToHtmlRatio=page.textToHtmlRatio,
+            hasJsonLd=bool(page.jsonLd),
+            totalLinks=len(links),
+            internalLinks=internalLinks,
+            nofollowLinks=nofollowLinks,
+        )
+
+    def recordPageSummary(
+        self,
+        *,
+        noindex: bool,
+        nofollow: bool,
+        wordCount: int,
+        textToHtmlRatio: float,
+        hasJsonLd: bool,
+        totalLinks: int,
+        internalLinks: int,
+        nofollowLinks: int,
+    ) -> None:
+        """Accumulate quality and link-yield metrics without holding an ExtractedPage message."""
         self._pages += 1
-        if page.metadata.noindex:
+        if noindex:
             self._noindex += 1
-        if page.metadata.nofollow:
+        if nofollow:
             self._nofollow += 1
-        if page.wordCount == 0:
+        if wordCount == 0:
             self._emptyBody += 1
-        if page.wordCount > 0 and (
-            page.wordCount < self._thinWordThreshold
-            or page.textToHtmlRatio < self._thinRatioThreshold
+        elif (
+            wordCount < self._thinWordThreshold
+            or textToHtmlRatio < self._thinRatioThreshold
         ):
             self._thinPages += 1
-        if page.jsonLd:
+        if hasJsonLd:
             self._jsonLdPages += 1
 
-        self._totalWords += page.wordCount
-        links = page.outboundLinks
-        self._totalLinks += len(links)
-        for link in links:
-            if link.isInternal:
-                self._internalLinks += 1
-            if link.nofollow:
-                self._nofollowLinks += 1
+        self._totalWords += wordCount
+        self._totalLinks += totalLinks
+        self._internalLinks += internalLinks
+        self._nofollowLinks += nofollowLinks
 
     def snapshot(self) -> dict:
         """Return a complete extraction telemetry snapshot without printing."""

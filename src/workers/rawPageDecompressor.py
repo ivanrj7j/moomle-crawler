@@ -48,6 +48,7 @@ class RawPageDecompressorWorker(Worker):
         pollTimeoutMs: int = 500,
         maxPollRecords: int = 64,
         startTimeout: float = 20.0,
+        rawOnly: bool = False,
     ):
         """Initialize the Kafka consumer, SeaweedFS store settings, and decompression thread pool."""
         super().__init__(concurrency=concurrency)
@@ -63,6 +64,7 @@ class RawPageDecompressorWorker(Worker):
         self._pollTimeoutMs = pollTimeoutMs
         self._maxPollRecords = maxPollRecords
         self._startTimeout = startTimeout
+        self._rawOnly = rawOnly
 
         self.inQueue = asyncio.Queue(maxsize=bufferSize)
         self.outQueue = asyncio.Queue(maxsize=bufferSize)
@@ -85,7 +87,7 @@ class RawPageDecompressorWorker(Worker):
                 accessKey=self._accessKey,
                 secretKey=self._secretKey,
             )
-        if self._executor is None:
+        if self._executor is None and not self._rawOnly:
             self._executor = ThreadPoolExecutor(
                 max_workers=self._concurrency,
                 thread_name_prefix="moomle-decompress",
@@ -216,20 +218,31 @@ class RawPageDecompressorWorker(Worker):
                 assert self._store is not None
                 result = await obs.get_async(self._store, blobKey)
                 compressed = bytes(await result.bytes_async())
-                html, rawLen, cpuDelta = await loop.run_in_executor(
-                    self._executor, _decompressHtml, compressed
-                )
                 self.bytesCompressed += len(compressed)
-                self.bytesDecompressed += rawLen
-                await self.outQueue.put(
-                    {
-                        "url_hash": pointer.get("url_hash", ""),
-                        "url": url,
-                        "blob_key": blobKey,
-                        "size_bytes": len(compressed),
-                        "html": html,
-                    }
-                )
+                if self._rawOnly:
+                    await self.outQueue.put(
+                        {
+                            "url_hash": pointer.get("url_hash", ""),
+                            "url": url,
+                            "blob_key": blobKey,
+                            "size_bytes": len(compressed),
+                            "compressed": compressed,
+                        }
+                    )
+                else:
+                    html, rawLen, cpuDelta = await loop.run_in_executor(
+                        self._executor, _decompressHtml, compressed
+                    )
+                    self.bytesDecompressed += rawLen
+                    await self.outQueue.put(
+                        {
+                            "url_hash": pointer.get("url_hash", ""),
+                            "url": url,
+                            "blob_key": blobKey,
+                            "size_bytes": len(compressed),
+                            "html": html,
+                        }
+                    )
             except Exception as error:
                 hadError = True
                 await self._log(
