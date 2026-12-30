@@ -496,8 +496,11 @@ async def runCrawl(
                 and postgresURLWorker.inQueue.empty()
                 and postgresStatusWorker.inQueue.empty()
                 and objectStorageWorker.inQueue.empty()
+                and objectStorageWorker._metaQueue.empty()
                 and requestWorker.inQueue.empty()
+                and not any(s.isBusy for s in requestWorker.workerStats)
                 and parserWorker.inQueue.empty()
+                and not any(s.isBusy for s in parserWorker.workerStats)
                 and parserWorker.outQueue.empty()
             )
             if isDry:
@@ -522,7 +525,7 @@ async def runCrawl(
 
         if stopEvent.is_set():
             drainMsg = f"Stop requested ({stats['parsed']:,} parsed), draining in-flight tasks..."
-        elif effectiveTarget is not None:
+        elif effectiveTarget is not None and stats["parsed"] >= effectiveTarget:
             drainMsg = (
                 f"Target reached ({stats['parsed']}/{effectiveTarget} parsed), "
                 "waiting for in-flight tasks..."

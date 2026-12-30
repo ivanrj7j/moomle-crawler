@@ -51,6 +51,7 @@ _PROCESS_EXTRACTOR: PageContentExtractor | None = None
 def _initExtractWorker() -> None:
     """Initialize one reusable PageContentExtractor per worker process."""
     global _PROCESS_EXTRACTOR
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     _PROCESS_EXTRACTOR = PageContentExtractor()
 
 
@@ -163,9 +164,12 @@ async def runExtractLoop(
             else:
                 if "\x00" in item["html"][:binarySniffBytes]:
                     raise ValueError("Binary payload detected (NUL byte in header)")
+                rawBytes = item.get("raw_bytes")
+                if rawBytes is None:
+                    rawBytes = len(item["html"].encode("utf-8", errors="ignore"))
                 extractionMonitor.recordDecompressed(
                     item["size_bytes"],
-                    len(item["html"].encode("utf-8", errors="ignore")),
+                    rawBytes,
                 )
                 page, extMs = await loop.run_in_executor(
                     executor,
@@ -587,6 +591,8 @@ async def runExtraction(
         if extractTasks:
             await asyncio.gather(*extractTasks, return_exceptions=True)
         await extractedStorage.flushPending()
+        if markTask is not None:
+            await extractedStorage.outQueue.join()
         await extractedStorage.stop()
         if markTask is not None:
             markTask.cancel()
@@ -601,14 +607,38 @@ async def runExtraction(
         finalRes = resourceMonitor.snapshot()
         await resourceMonitor.stop()
         finalExt = extractionMonitor.snapshot()
-        finalRp = await rawPagesMonitor.snapshot()
-        finalSw = await seaweedMonitor.snapshotBuckets()
-        finalKfk = await kafkaMonitor.snapshot()
+        finalRp: dict = {}
+        finalSw: dict = {}
+        finalKfk: dict = {}
+        try:
+            finalRp = await rawPagesMonitor.snapshot()
+        except Exception as error:
+            await logger.log(
+                f"Teardown raw_pages snapshot failed: {type(error).__name__}: {error}",
+                level="WARNING",
+                source="extract",
+            )
+        try:
+            finalSw = await seaweedMonitor.snapshotBuckets()
+        except Exception as error:
+            await logger.log(
+                f"Teardown SeaweedFS snapshot failed: {type(error).__name__}: {error}",
+                level="WARNING",
+                source="extract",
+            )
+        try:
+            finalKfk = await kafkaMonitor.snapshot()
+        except Exception as error:
+            await logger.log(
+                f"Teardown Kafka snapshot failed: {type(error).__name__}: {error}",
+                level="WARNING",
+                source="extract",
+            )
 
         await seaweedMonitor.stop()
         await kafkaMonitor.stop()
         await rawPagesMonitor.stop()
-        executor.shutdown(wait=True)
+        await asyncio.to_thread(executor.shutdown, wait=True)
         await pool.close()
 
         elapsed = time.perf_counter() - startTime

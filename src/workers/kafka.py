@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from typing import TYPE_CHECKING, Literal
@@ -183,24 +184,47 @@ class KafkaWorker(Worker):
             )
             self._ownsPool = True
 
-        if self._producer is None:
-            self._producer = AIOKafkaProducer(
-                bootstrap_servers=self._bootstrapServers,
-                compression_type=self._compressionType,
-            )
-            await self._producer.start()
+        try:
+            if self._producer is None:
+                producer = AIOKafkaProducer(
+                    bootstrap_servers=self._bootstrapServers,
+                    compression_type=self._compressionType,
+                )
+                await producer.start()
+                self._producer = producer
 
-        if self._admin is None:
-            self._admin = AIOKafkaAdminClient(bootstrap_servers=self._bootstrapServers)
-            await self._admin.start()
+            if self._admin is None:
+                admin = AIOKafkaAdminClient(bootstrap_servers=self._bootstrapServers)
+                await admin.start()
+                self._admin = admin
 
-        if self._metaConsumer is None:
-            # No group_id so offset queries never join or rebalance the consumer group.
-            self._metaConsumer = AIOKafkaConsumer(
-                bootstrap_servers=self._bootstrapServers,
-                enable_auto_commit=False,
-            )
-            await self._metaConsumer.start()
+            if self._metaConsumer is None:
+                # No group_id so offset queries never join or rebalance the consumer group.
+                metaConsumer = AIOKafkaConsumer(
+                    bootstrap_servers=self._bootstrapServers,
+                    enable_auto_commit=False,
+                )
+                await metaConsumer.start()
+                self._metaConsumer = metaConsumer
+        except BaseException:
+            if self._metaConsumer is not None:
+                with contextlib.suppress(Exception):
+                    await self._metaConsumer.stop()
+                self._metaConsumer = None
+            if self._admin is not None:
+                with contextlib.suppress(Exception):
+                    await self._admin.close()
+                self._admin = None
+            if self._producer is not None:
+                with contextlib.suppress(Exception):
+                    await self._producer.stop()
+                self._producer = None
+            if self._ownsPool and self._pool is not None:
+                with contextlib.suppress(Exception):
+                    await self._pool.close()
+                self._pool = None
+                self._ownsPool = False
+            raise
 
         await super().start(context)
         await self._log(

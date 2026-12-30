@@ -216,6 +216,7 @@ class ObjectStorageWorker(Worker):
             async with self._pool.acquire() as conn:
                 await conn.execute(_UPSERT_RAW_PAGE_SQL, hashes, urls, blobKeys, sizes)
         except Exception as error:
+            self._metaBuffer = batch + self._metaBuffer
             await self._log(
                 f"Failed to save {count:,} raw_pages rows (reason={reason}): "
                 f"{type(error).__name__}: {error}",

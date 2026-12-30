@@ -36,3 +36,10 @@ repos:
         language: system
         pass_filenames: false
         files: ^(pyproject\.toml|uv\.lock)$
+
+      - id: unit-tests
+        name: Run unit tests (unittest)
+        entry: uv run --frozen python -m unittest discover -s tests
+        language: system
+        pass_filenames: false
+        types: [python]

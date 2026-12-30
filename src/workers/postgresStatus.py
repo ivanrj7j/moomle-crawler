@@ -184,6 +184,7 @@ class PostgresStatusWorker(Worker):
                     # asyncpg returns "UPDATE <N>".
                     updated = int(status.rsplit(" ", 1)[-1]) if status else 0
         except Exception as error:
+            self._buffer = batch + self._buffer
             self.workerStats[0].errors += count
             await self._log(
                 f"Failed to mark {count:,} rows as {self._label} in PostgreSQL "

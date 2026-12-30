@@ -118,11 +118,18 @@ class URLFrontier:
         if not sep:
             return url, ""
 
-        authority, _, pathAndQuery = rest.partition("/")
-        qInAuth = authority.find("?")
-        if qInAuth != -1:
-            pathAndQuery = authority[qInAuth:]
-            authority = authority[:qInAuth]
+        rest, _, _ = rest.partition("#")
+        slashIdx = rest.find("/")
+        qIdx = rest.find("?")
+        if qIdx != -1 and (slashIdx == -1 or qIdx < slashIdx):
+            authority = rest[:qIdx]
+            pathAndQuery = rest[qIdx:]
+        elif slashIdx != -1:
+            authority = rest[:slashIdx]
+            pathAndQuery = rest[slashIdx + 1 :]
+        else:
+            authority = rest
+            pathAndQuery = ""
 
         lowerAuthority = authority.lower()
         if lowerAuthority.startswith("["):

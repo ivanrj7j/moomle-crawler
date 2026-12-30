@@ -104,12 +104,16 @@ class TermIndex:
         self._anchors = anchors
         self._offsets = offsets
         self._termsFile = termsPath.open("rb")
-        self._termsSize = termsPath.stat().st_size
-        self._mmap: mmap.mmap | None = (
-            mmap.mmap(self._termsFile.fileno(), 0, access=mmap.ACCESS_READ)
-            if self._termsSize > 0
-            else None
-        )
+        try:
+            self._termsSize = termsPath.stat().st_size
+            self._mmap: mmap.mmap | None = (
+                mmap.mmap(self._termsFile.fileno(), 0, access=mmap.ACCESS_READ)
+                if self._termsSize > 0
+                else None
+            )
+        except BaseException:
+            self._termsFile.close()
+            raise
 
     @property
     def anchorCount(self) -> int:

@@ -170,6 +170,7 @@ class PostgresURLWorker(Worker):
             async with self._pool.acquire() as conn:
                 await conn.execute(_INSERT_SQL, hashes, urls, hosts, priorities)
         except Exception as error:
+            self._buffer = batch + self._buffer
             self.workerStats[0].errors += count
             await self._log(
                 f"Failed to save {count:,} URLs to PostgreSQL "

@@ -42,10 +42,11 @@ async def _relayRawPages(
     """Forward raw (key, zstdBytes) tuples from ParsedPageReaderWorker to DocumentTokenizerWorker."""
     while True:
         key, compressed = await reader.outQueue.get()
-        reader.outQueue.task_done()
-        if stopEvent.is_set():
-            continue
-        await tokenizer.enqueueRaw(key, compressed)
+        try:
+            if not stopEvent.is_set():
+                await tokenizer.enqueueRaw(key, compressed)
+        finally:
+            reader.outQueue.task_done()
 
 
 async def _relayTokenized(
@@ -56,10 +57,11 @@ async def _relayTokenized(
     """Forward TokenizedDocument items from DocumentTokenizerWorker to SegmentWriterWorker."""
     while True:
         doc = await tokenizer.outQueue.get()
-        tokenizer.outQueue.task_done()
-        if stopEvent.is_set():
-            continue
-        await writer.addDocument(doc)
+        try:
+            if not stopEvent.is_set():
+                await writer.addDocument(doc)
+        finally:
+            tokenizer.outQueue.task_done()
 
 
 async def _reportProgress(
@@ -290,11 +292,11 @@ async def runIndexing(
 
                 if not interrupted:
                     await reader.flushPending()
-                    while not reader.outQueue.empty() and not stopEvent.is_set():
-                        await asyncio.sleep(0.05)
+                    if not stopEvent.is_set():
+                        await reader.outQueue.join()
                     await tokenizer.flushPending()
-                    while not tokenizer.outQueue.empty() and not stopEvent.is_set():
-                        await asyncio.sleep(0.05)
+                    if not stopEvent.is_set():
+                        await tokenizer.outQueue.join()
                     await writer.flushPending()
                     interrupted = stopEvent.is_set()
                 buildElapsed = time.perf_counter() - startTime

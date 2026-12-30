@@ -105,6 +105,9 @@ class RawPageDecompressorWorker(Worker):
             except TimeoutError as error:
                 with contextlib.suppress(Exception):
                     await consumer.stop()
+                if self._executor is not None:
+                    self._executor.shutdown(wait=False, cancel_futures=True)
+                    self._executor = None
                 raise TimeoutError(
                     f"Kafka raw-pages consumer timed out after {self._startTimeout:.0f}s "
                     f"joining group '{self._groupId}' on '{self._topic}'"
@@ -112,6 +115,9 @@ class RawPageDecompressorWorker(Worker):
             except BaseException:
                 with contextlib.suppress(Exception):
                     await consumer.stop()
+                if self._executor is not None:
+                    self._executor.shutdown(wait=False, cancel_futures=True)
+                    self._executor = None
                 raise
             self._consumer = consumer
 
@@ -240,6 +246,7 @@ class RawPageDecompressorWorker(Worker):
                             "url": url,
                             "blob_key": blobKey,
                             "size_bytes": len(compressed),
+                            "raw_bytes": rawLen,
                             "html": html,
                         }
                     )

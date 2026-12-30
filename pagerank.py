@@ -25,16 +25,20 @@ async def _relayPages(
     try:
         while True:
             page = await reader.outQueue.get()
-            reader.outQueue.task_done()
-            await writer.addPage(page)
+            try:
+                await writer.addPage(page)
+            finally:
+                reader.outQueue.task_done()
     finally:
         while True:
             try:
                 page = reader.outQueue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-            reader.outQueue.task_done()
-            await writer.addPage(page)
+            try:
+                await writer.addPage(page)
+            finally:
+                reader.outQueue.task_done()
 
 
 async def _reportProgress(
@@ -125,16 +129,15 @@ async def runPageRank(
         )
 
         if not skipBuild:
-            if edgesPath.exists():
-                shutil.rmtree(edgesPath)
-            edgesPath.mkdir(parents=True, exist_ok=True)
-
             async with pool.acquire() as conn:
                 processedCount = int(
                     await conn.fetchval(
                         "SELECT COUNT(*) FROM raw_pages WHERE status = 'processed'"
                     )
                 )
+            if edgesPath.exists():
+                shutil.rmtree(edgesPath)
+            edgesPath.mkdir(parents=True, exist_ok=True)
             totalTarget = (
                 min(limit, processedCount) if limit is not None else processedCount
             )
@@ -209,8 +212,7 @@ async def runPageRank(
                 interrupted = stopEvent.is_set()
 
                 await reader.flushPending()
-                while not reader.outQueue.empty():
-                    await asyncio.sleep(0.05)
+                await reader.outQueue.join()
                 await writer.flushPending()
                 buildElapsed = time.perf_counter() - startTime
             finally:

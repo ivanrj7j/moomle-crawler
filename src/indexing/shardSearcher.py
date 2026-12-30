@@ -112,9 +112,13 @@ class ShardSearcher:
         self._shardNames = [d.name for d in self._shardDirs]
         self._manifests = [readSegmentManifest(d) for d in self._shardDirs]
         self._totalDocs = sum(int(m["docCount"]) for m in self._manifests)
-        self._blockSizes = [
-            int(m.get("docStoreBlockSize", 128)) for m in self._manifests
-        ]
+        self._blockSizes: list[int] = []
+        for d, m in zip(self._shardDirs, self._manifests, strict=True):
+            if "docStoreBlockSize" not in m:
+                raise ValueError(
+                    f"Missing 'docStoreBlockSize' in manifest for shard '{d}'"
+                )
+            self._blockSizes.append(int(m["docStoreBlockSize"]))
         self._idxData = [(d / "docstore.idx").read_bytes() for d in self._shardDirs]
 
         self._auths: list[list[float]] = []
@@ -137,24 +141,28 @@ class ShardSearcher:
             for auths in self._auths
         ]
 
-        self._postFiles = [(d / "postings.bin").open("rb") for d in self._shardDirs]
-        self._posFiles = [
-            (d / "positions.bin").open("rb")
-            if (d / "positions.bin").is_file()
-            else None
-            for d in self._shardDirs
-        ]
-        self._docStoreFiles = [(d / "docstore.bin").open("rb") for d in self._shardDirs]
-        self._docStoreMmaps: list[mmap.mmap | None] = [
-            mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-            if (d / "docstore.bin").stat().st_size > 0
-            else None
-            for d, f in zip(self._shardDirs, self._docStoreFiles, strict=True)
-        ]
-        self._termIndices: list[TermIndex | None] = [
-            TermIndex(d) if (d / TERM_INDEX_FILENAME).is_file() else None
-            for d in self._shardDirs
-        ]
+        self._postFiles: list[object] = []
+        self._posFiles: list[object | None] = []
+        self._docStoreFiles: list[object] = []
+        self._docStoreMmaps: list[mmap.mmap | None] = []
+        self._termIndices: list[TermIndex | None] = []
+        try:
+            for d in self._shardDirs:
+                self._postFiles.append((d / "postings.bin").open("rb"))
+                posPath = d / "positions.bin"
+                self._posFiles.append(posPath.open("rb") if posPath.is_file() else None)
+                dsFile = (d / "docstore.bin").open("rb")
+                self._docStoreFiles.append(dsFile)
+                self._docStoreMmaps.append(
+                    mmap.mmap(dsFile.fileno(), 0, access=mmap.ACCESS_READ)
+                    if (d / "docstore.bin").stat().st_size > 0
+                    else None
+                )
+                idxPath = d / TERM_INDEX_FILENAME
+                self._termIndices.append(TermIndex(d) if idxPath.is_file() else None)
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def shardCount(self) -> int:

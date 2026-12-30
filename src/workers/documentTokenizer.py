@@ -182,7 +182,14 @@ class DocumentTokenizerWorker(Worker):
     async def stop(self, force: bool = False):
         """Drain tasks, shut down worker processes, and log summary counters."""
         try:
-            await super().stop()
+            if force:
+                for task in self._tasks:
+                    task.cancel()
+                if self._tasks:
+                    await asyncio.gather(*self._tasks, return_exceptions=True)
+                self._tasks.clear()
+            else:
+                await super().stop()
         finally:
             if self._executor is not None:
                 executor = self._executor

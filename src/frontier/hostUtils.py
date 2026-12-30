@@ -22,7 +22,18 @@ _MULTI_PART_TLDS = {
 
 def groupHost(host: str) -> str:
     """Reduce a hostname to its base domain so subdomains share one rate-limit key."""
-    cleanHost = host.lower().strip().split(":", 1)[0].rstrip(".")
+    cleanHost = host.lower().strip().rstrip(".")
+    if not cleanHost:
+        return ""
+
+    if cleanHost.startswith("["):
+        endBracket = cleanHost.find("]")
+        if endBracket != -1:
+            cleanHost = cleanHost[1:endBracket]
+    elif cleanHost.count(":") == 1:
+        cleanHost = cleanHost.split(":", 1)[0]
+
+    cleanHost = cleanHost.rstrip(".")
     if not cleanHost:
         return ""
 
