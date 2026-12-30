@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 
 import src.config as config
 
 from ..crawler import Requester
 from ..exceptions import RequestFailed
-from ..frontier.hostUtils import groupHost
+from ..urlUtils import extractRawHost, groupHost
 from .worker import Worker
 
 if TYPE_CHECKING:
@@ -60,7 +59,7 @@ class RequesterWorker(Worker):
             startedAt: float | None = None
             hadError = False
             try:
-                rawHost = urlparse(url).netloc.lower().split(":", 1)[0]
+                rawHost = extractRawHost(url)
                 if self._context is not None and rawHost in self._context.deadHosts:
                     requeued = True
                     continue

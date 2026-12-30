@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 import src.config as config
 
-from .hostUtils import groupHost
+from ..urlUtils import CRAWL_TRACKING_PARAMS, extractRawHost, groupHost
 from .mercatorFrontier import MercatorFrontier
 
 if TYPE_CHECKING:
@@ -26,19 +26,6 @@ _LOW_PRIORITY_HOSTS = {
     "worldcat.org",
     "aleph.nkp.cz",
 }
-
-_TRACKING_PARAMS = frozenset(
-    {
-        "fbclid",
-        "gclid",
-        "msclkid",
-        "mc_cid",
-        "mc_eid",
-        "ref_src",
-        "ref_url",
-        "igshid",
-    }
-)
 
 
 class URLFrontier:
@@ -154,7 +141,7 @@ class URLFrontier:
                 if not part:
                     continue
                 key = part.partition("=")[0].lower()
-                if key.startswith("utm_") or key in _TRACKING_PARAMS:
+                if key.startswith("utm_") or key in CRAWL_TRACKING_PARAMS:
                     continue
                 kept.append(part)
             if kept:
@@ -269,10 +256,7 @@ class URLFrontier:
                 hasDeadHosts = bool(self._context.deadHosts)
                 while self.lowPriorityQueue:
                     url, host, priority = self.lowPriorityQueue.popleft()
-                    if hasDeadHosts and (
-                        urlparse(url).netloc.lower().split(":", 1)[0]
-                        in self._context.deadHosts
-                    ):
+                    if hasDeadHosts and extractRawHost(url) in self._context.deadHosts:
                         continue
                     if hasRateLimits and self.isRateLimited(host):
                         if not self.politeFrontier.push(
@@ -330,10 +314,7 @@ class URLFrontier:
                 while bucket:
                     url, _, _ = bucket.popleft()
                     self.fastCount -= 1
-                    if hasDeadHosts and (
-                        urlparse(url).netloc.lower().split(":", 1)[0]
-                        in self._context.deadHosts
-                    ):
+                    if hasDeadHosts and extractRawHost(url) in self._context.deadHosts:
                         continue
                     chosenUrl = url
                     break

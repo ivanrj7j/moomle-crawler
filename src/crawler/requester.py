@@ -11,7 +11,7 @@ from aiohttp import ClientConnectorDNSError, ClientSession, ClientTimeout, TCPCo
 import src.config as config
 
 from ..exceptions import RequestFailed
-from ..frontier.hostUtils import groupHost
+from ..urlUtils import extractRawHost, groupHost
 
 if TYPE_CHECKING:
     from ..context import Context
@@ -22,7 +22,7 @@ _HARD_FAIL_STATUSES = frozenset({401, 403, 405})
 
 def _rawHost(url: str) -> str:
     """Return lowercased hostname without port from url."""
-    return urlparse(url).netloc.lower().split(":", 1)[0]
+    return extractRawHost(url)
 
 
 def _parseRetryAfter(value: str | None) -> float | None:

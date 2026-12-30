@@ -106,8 +106,14 @@ def _hasBinaryExtension(url: str) -> bool:
     return lastSegment[dot:].lower() in _BINARY_EXTENSIONS
 
 
+_DEFAULT_BLACKLIST_PATH = (
+    Path(__file__).resolve().parent.parent.parent / "blacklist.txt"
+)
+_NON_HTTP_SCHEMES = ("mailto:", "javascript:", "tel:", "data:", "vbscript:", "about:")
+
+
 class URLParser:
-    def __init__(self, blacklistPath: str | Path = "blacklist.txt"):
+    def __init__(self, blacklistPath: str | Path = _DEFAULT_BLACKLIST_PATH):
         """Load and compile URL blocker regex patterns from blacklistPath."""
         self.specialBlockers, self._fastBlockers = self._loadBlockers(
             Path(blacklistPath)
@@ -199,6 +205,9 @@ class URLParser:
 
         cleaned = targetURL.strip()
         if not cleaned or cleaned.startswith("#"):
+            return None
+        lowerCleaned = cleaned.lower()
+        if lowerCleaned.startswith(_NON_HTTP_SCHEMES):
             return None
 
         if cleaned.startswith("/") or not self._isAbsolute(cleaned):

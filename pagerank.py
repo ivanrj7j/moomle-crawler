@@ -12,6 +12,7 @@ from src.context import Context
 from src.logger import Logger
 from src.monitors import ResourceMonitor
 from src.pagerank import AuthorityRankScorer
+from src.runtime import installSigintHandler, relayQueue
 from src.workers import EdgeWriterWorker, ParsedPageReaderWorker
 
 reportInterval = 2.0
@@ -22,23 +23,7 @@ async def _relayPages(
     writer: EdgeWriterWorker,
 ) -> None:
     """Forward decoded ExtractedPage messages from ParsedPageReaderWorker to EdgeWriterWorker."""
-    try:
-        while True:
-            page = await reader.outQueue.get()
-            try:
-                await writer.addPage(page)
-            finally:
-                reader.outQueue.task_done()
-    finally:
-        while True:
-            try:
-                page = reader.outQueue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            try:
-                await writer.addPage(page)
-            finally:
-                reader.outQueue.task_done()
+    await relayQueue(reader.outQueue, writer.addPage, drainOnCancel=True)
 
 
 async def _reportProgress(
@@ -103,17 +88,11 @@ async def runPageRank(
     stopEvent = asyncio.Event()
     loop = asyncio.get_running_loop()
 
-    def _handleSigint(signum, frame) -> None:
-        if not stopEvent.is_set():
-            loop.call_soon_threadsafe(stopEvent.set)
-            print(
-                "\nCtrl+C received — stopping feed and draining in-flight PageRank tasks..."
-            )
-        else:
-            raise KeyboardInterrupt
-
-    prevSigint = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGINT, _handleSigint)
+    prevSigint = installSigintHandler(
+        loop,
+        stopEvent,
+        "\nCtrl+C received — stopping feed and draining in-flight PageRank tasks...",
+    )
 
     logger = Logger(logPath="pagerank.log", flushSize=100)
     context = Context(logger=logger)

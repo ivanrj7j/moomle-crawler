@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..frontier.hostUtils import groupHost
+from ..urlUtils import groupHost
 
 DEFAULT_RULES_PATH = (
     Path(__file__).resolve().parent.parent.parent / "authorityRules.json"

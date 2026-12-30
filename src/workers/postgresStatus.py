@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Literal
@@ -10,6 +9,7 @@ import asyncpg
 
 import src.config as config
 
+from ..urlUtils import hashKey16
 from .worker import Worker
 
 if TYPE_CHECKING:
@@ -39,7 +39,7 @@ _MARK_URL_EXTRACTED_SQL = """
 
 def _hashKey(key: str) -> bytes:
     """Return a 16-byte BLAKE2b digest matching urls.url_hash."""
-    return hashlib.blake2b(key.encode("utf-8"), digest_size=16).digest()
+    return hashKey16(key)
 
 
 def _modeDefaults(

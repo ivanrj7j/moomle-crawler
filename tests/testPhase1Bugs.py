@@ -11,10 +11,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import extract
 import index as indexScript
 import pagerank as pagerankScript
-from src.frontier.hostUtils import groupHost
 from src.frontier.urlFrontier import URLFrontier
 from src.indexing.shardSearcher import ShardSearcher
 from src.indexing.termIndex import TermIndex
+from src.urlUtils import groupHost
 from src.workers.documentTokenizer import DocumentTokenizerWorker
 from src.workers.kafka import KafkaWorker
 from src.workers.objectStorage import ObjectStorageWorker

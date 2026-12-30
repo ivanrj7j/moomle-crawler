@@ -5,13 +5,13 @@ import json
 import re
 from collections import Counter
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 from selectolax.lexbor import LexborHTMLParser, SelectolaxError
 
-from ..frontier.hostUtils import groupHost
 from ..models import ExtractedPage, OutboundLink, PageMetadata, StringList
 from ..parser.urlParser import URLParser
+from ..urlUtils import extractRawHost, groupHost, hashKey16, stripFragment
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
@@ -54,12 +54,12 @@ def _cleanText(value: str | None) -> str:
 
 def _hashUrlBytes(url: str) -> bytes:
     """Compute a 16-byte BLAKE2b digest for url_hash."""
-    return hashlib.blake2b(url.strip().encode("utf-8"), digest_size=16).digest()
+    return hashKey16(url.strip())
 
 
 def _hashContentBytes(text: str) -> bytes:
     """Compute a 16-byte BLAKE2b digest of normalized body text for exact deduplication."""
-    return hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
+    return hashKey16(text)
 
 
 def _computeSimhash(text: str) -> int:
@@ -188,7 +188,7 @@ class PageContentExtractor:
         canonicalUrl = ""
         if canonicalRaw:
             try:
-                canonicalUrl = urljoin(pageUrl, canonicalRaw.strip()).split("#", 1)[0]
+                canonicalUrl = stripFragment(urljoin(pageUrl, canonicalRaw.strip()))
             except ValueError:
                 canonicalUrl = ""
 
@@ -358,7 +358,7 @@ class PageContentExtractor:
     def extract(self, html: str, url: str, urlHash: bytes = b"") -> ExtractedPage:
         """Parse html in a single Lexbor pass and return a Protobuf ExtractedPage message."""
         tree = LexborHTMLParser(html)
-        pageNetloc = urlparse(url).netloc.lower().split(":", 1)[0]
+        pageNetloc = extractRawHost(url)
         pageHost = groupHost(pageNetloc) if pageNetloc else ""
 
         # Extract head, structured data, and deduplicated links BEFORE decomposing noise nodes.

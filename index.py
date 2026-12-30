@@ -12,6 +12,7 @@ from src.context import Context
 from src.indexing import SegmentMerger
 from src.logger import Logger
 from src.monitors import ResourceMonitor
+from src.runtime import drainQueueNowait, installSigintHandler, relayQueue
 from src.workers import (
     DocumentTokenizerWorker,
     ParsedPageReaderWorker,
@@ -23,15 +24,7 @@ reportInterval = 2.0
 
 def _drainQueueNowait(queue: asyncio.Queue) -> int:
     """Drop all unstarted items from an asyncio.Queue without blocking."""
-    dropped = 0
-    while True:
-        try:
-            queue.get_nowait()
-        except asyncio.QueueEmpty:
-            break
-        queue.task_done()
-        dropped += 1
-    return dropped
+    return drainQueueNowait(queue)
 
 
 async def _relayRawPages(
@@ -40,13 +33,11 @@ async def _relayRawPages(
     stopEvent: asyncio.Event,
 ) -> None:
     """Forward raw (key, zstdBytes) tuples from ParsedPageReaderWorker to DocumentTokenizerWorker."""
-    while True:
-        key, compressed = await reader.outQueue.get()
-        try:
-            if not stopEvent.is_set():
-                await tokenizer.enqueueRaw(key, compressed)
-        finally:
-            reader.outQueue.task_done()
+    await relayQueue(
+        reader.outQueue,
+        lambda item: tokenizer.enqueueRaw(item[0], item[1]),
+        stopEvent=stopEvent,
+    )
 
 
 async def _relayTokenized(
@@ -55,13 +46,7 @@ async def _relayTokenized(
     stopEvent: asyncio.Event,
 ) -> None:
     """Forward TokenizedDocument items from DocumentTokenizerWorker to SegmentWriterWorker."""
-    while True:
-        doc = await tokenizer.outQueue.get()
-        try:
-            if not stopEvent.is_set():
-                await writer.addDocument(doc)
-        finally:
-            tokenizer.outQueue.task_done()
+    await relayQueue(tokenizer.outQueue, writer.addDocument, stopEvent=stopEvent)
 
 
 async def _reportProgress(
@@ -124,21 +109,18 @@ async def runIndexing(
     forceStop = False
     loop = asyncio.get_running_loop()
 
-    def _handleSigint(signum, frame) -> None:
+    def _markForce() -> None:
         nonlocal forceStop
-        if not stopEvent.is_set():
-            loop.call_soon_threadsafe(stopEvent.set)
-            print(
-                "\nCtrl+C received — stopping feed, dropping unstarted backlog, "
-                "and flushing current segment..."
-            )
-        else:
-            forceStop = True
-            print("\nSecond Ctrl+C received — forcing immediate exit...")
-            raise KeyboardInterrupt
+        forceStop = True
+        print("\nSecond Ctrl+C received — forcing immediate exit...")
 
-    prevSigint = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGINT, _handleSigint)
+    prevSigint = installSigintHandler(
+        loop,
+        stopEvent,
+        "\nCtrl+C received — stopping feed, dropping unstarted backlog, "
+        "and flushing current segment...",
+        onForce=_markForce,
+    )
 
     logger = Logger(logPath="index.log", flushSize=100)
     context = Context(logger=logger)

@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 import src.config as config
 
-from .hostUtils import groupHost
+from ..urlUtils import groupHost
 
 
 class MercatorFrontier:

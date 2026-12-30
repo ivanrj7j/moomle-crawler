@@ -1,17 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 
 import asyncpg
 
 import src.config as config
 
-from ..frontier.hostUtils import groupHost
+from ..urlUtils import groupHost, hashKey16
 from .worker import Worker
 
 if TYPE_CHECKING:
@@ -26,12 +24,14 @@ _INSERT_SQL = """
 
 def _hashKey(key: str) -> bytes:
     """Return a 16-byte BLAKE2b digest for compact PRIMARY KEY deduplication."""
-    return hashlib.blake2b(key.encode("utf-8"), digest_size=16).digest()
+    return hashKey16(key)
 
 
 def _extractHost(url: str) -> str:
     """Return the grouped base domain for url (falling back to raw netloc)."""
-    netloc = urlparse(url).netloc.lower().split(":", 1)[0]
+    from ..urlUtils import extractRawHost
+
+    netloc = extractRawHost(url)
     return groupHost(netloc) if netloc else ""
 
 

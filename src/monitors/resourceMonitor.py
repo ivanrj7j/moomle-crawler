@@ -5,10 +5,10 @@ import time
 from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 
 import psutil
 
+from ..urlUtils import extractRawHost
 from .workerMonitor import WorkerMonitor
 
 if TYPE_CHECKING:
@@ -300,7 +300,7 @@ class ResourceMonitor:
                         "workerID": stat.workerID,
                         "elapsedSec": round(inFlightSec, 2),
                         "url": url,
-                        "host": urlparse(url).netloc.lower() if url else "",
+                        "host": extractRawHost(url) if url else "",
                     }
 
             totalBusyDelta += busyDelta

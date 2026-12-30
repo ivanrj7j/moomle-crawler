@@ -19,6 +19,7 @@ from src.monitors import (
     ResourceMonitor,
     SeaweedMonitor,
 )
+from src.runtime import installSigintHandler, relayQueue
 from src.tui import ExtractTUI
 from src.workers import (
     ExtractedStorageWorker,
@@ -206,30 +207,16 @@ async def runMarkProcessedLoop(
     stats: dict[str, int],
 ) -> None:
     """Drain uploaded ExtractedStorageWorker pointers and mark both raw_pages and urls extracted."""
-    try:
-        while True:
-            pointer = await extractedStorage.outQueue.get()
-            extractedStorage.outQueue.task_done()
-            extractionMonitor.recordUploaded(pointer["rawBytes"], pointer["sizeBytes"])
-            stats["uploaded"] += 1
-            urlHash = pointer.get("urlHash")
-            if urlHash:
-                await rawStatusWorker.markExtracted(urlHash)
-                await urlExtractedWorker.markExtracted(urlHash)
-    finally:
-        # Drain any remaining items already sitting in outQueue before exiting.
-        while True:
-            try:
-                pointer = extractedStorage.outQueue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            extractedStorage.outQueue.task_done()
-            extractionMonitor.recordUploaded(pointer["rawBytes"], pointer["sizeBytes"])
-            stats["uploaded"] += 1
-            urlHash = pointer.get("urlHash")
-            if urlHash:
-                await rawStatusWorker.markExtracted(urlHash)
-                await urlExtractedWorker.markExtracted(urlHash)
+
+    async def _handleUploaded(pointer: dict) -> None:
+        extractionMonitor.recordUploaded(pointer["rawBytes"], pointer["sizeBytes"])
+        stats["uploaded"] += 1
+        urlHash = pointer.get("urlHash")
+        if urlHash:
+            await rawStatusWorker.markExtracted(urlHash)
+            await urlExtractedWorker.markExtracted(urlHash)
+
+    await relayQueue(extractedStorage.outQueue, _handleUploaded, drainOnCancel=True)
 
 
 async def pollExternalMonitors(
@@ -380,19 +367,13 @@ async def runExtraction(
         else:
             tuiApp.addEvent(eventMarkup if eventMarkup is not None else message)
 
-    def _handleSigint(signum, frame) -> None:
-        if not stopEvent.is_set():
-            loop.call_soon_threadsafe(stopEvent.set)
-            print(
-                "\nCtrl+C received — stopping extraction and draining in-flight tasks..."
-            )
-        else:
-            raise KeyboardInterrupt
-
     prevSigint = None
     if tuiApp is None:
-        prevSigint = signal.getsignal(signal.SIGINT)
-        signal.signal(signal.SIGINT, _handleSigint)
+        prevSigint = installSigintHandler(
+            loop,
+            stopEvent,
+            "\nCtrl+C received — stopping extraction and draining in-flight tasks...",
+        )
 
     logger = Logger(logPath="extract.log", flushSize=100)
     context = Context(logger=logger)

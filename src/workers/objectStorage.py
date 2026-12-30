@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import time
 from typing import TYPE_CHECKING
 
@@ -11,6 +10,7 @@ from obstore.store import S3Store
 
 import src.config as config
 
+from ..urlUtils import hashKey16
 from .worker import Worker
 
 if TYPE_CHECKING:
@@ -32,7 +32,7 @@ _UPSERT_RAW_PAGE_SQL = """
 
 def _hashKey(key: str) -> bytes:
     """Return a 16-byte BLAKE2b digest matching raw_pages.url_hash."""
-    return hashlib.blake2b(key.encode("utf-8"), digest_size=16).digest()
+    return hashKey16(key)
 
 
 def buildS3Store(

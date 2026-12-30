@@ -1,3 +1,3 @@
-from .hostUtils import groupHost
+from ..urlUtils import groupHost
 from .mercatorFrontier import MercatorFrontier
 from .urlFrontier import URLFrontier

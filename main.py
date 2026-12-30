@@ -10,6 +10,7 @@ from src.context import Context
 from src.frontier import URLFrontier
 from src.logger import Logger
 from src.monitors import KafkaMonitor, ResourceMonitor, SeaweedMonitor
+from src.runtime import drainQueueNowait, installSigintHandler
 from src.tui import MoomleTUI
 from src.workers import (
     KafkaURLConsumerWorker,
@@ -56,12 +57,7 @@ def normalizeUrl(url: str) -> str | None:
 
 def discardPending(queue: asyncio.Queue) -> None:
     """Drop unstarted items from queue so shutdown does not fetch extra pages."""
-    while True:
-        try:
-            queue.get_nowait()
-            queue.task_done()
-        except asyncio.QueueEmpty:
-            break
+    drainQueueNowait(queue)
 
 
 async def dispatchUrls(
@@ -313,18 +309,11 @@ async def runCrawl(
     sigintInstalled = False
     if tuiApp is None:
         loop = asyncio.get_running_loop()
-
-        def _handleSigint(signum, frame) -> None:
-            if not stopEvent.is_set():
-                loop.call_soon_threadsafe(stopEvent.set)
-                print(
-                    "\nCtrl+C received — stopping crawl and draining in-flight tasks..."
-                )
-            else:
-                raise KeyboardInterrupt
-
-        prevSigint = signal.getsignal(signal.SIGINT)
-        signal.signal(signal.SIGINT, _handleSigint)
+        prevSigint = installSigintHandler(
+            loop,
+            stopEvent,
+            "\nCtrl+C received — stopping crawl and draining in-flight tasks...",
+        )
         sigintInstalled = True
 
     logger = Logger()

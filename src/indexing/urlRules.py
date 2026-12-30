@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+from ..urlUtils import extractRawHost, stripHostPort
+
 STOPWORDS: frozenset[str] = frozenset(
     {
         "a",
@@ -121,7 +123,7 @@ def isDomainQuery(query: str) -> bool:
 
 def siteKey(url: str) -> str:
     """Normalize host aliases (www., m., youtu.be, *.youtube.com) into one diversity key."""
-    host = urlparse(url).netloc.lower()
+    host = extractRawHost(url)
     if host.startswith("www."):
         host = host[4:]
     if host.startswith("m."):
@@ -133,8 +135,10 @@ def siteKey(url: str) -> str:
 
 def canonicalUrl(url: str) -> str:
     """Canonicalize URLs to collapse tracking params, short aliases, and duplicate variants."""
+    from urllib.parse import urlparse
+
     p = urlparse(url)
-    host = p.netloc.lower()
+    host = stripHostPort(p.netloc)
     if host.startswith("www."):
         host = host[4:]
     if host.startswith("m."):
