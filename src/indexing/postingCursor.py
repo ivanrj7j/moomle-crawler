@@ -2,73 +2,25 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .indexBuilder import _F16_STRUCT, decodeDeltaVarints
-from .segmentIO import (
-    _DOCMETA_STRUCT,
-    _POS_HDR_STRUCT,
-    _POST_BLK_HDR_STRUCT,
-    TermBinEntry,
+from .codec import (
+    DOCMETA_STRUCT,
+    F16_STRUCT,
+    POS_HDR_STRUCT,
+    POST_BLK_HDR_STRUCT,
+    decodeDeltaVarints,
+    decodeDeltaVarintsSlice,
+    decodeVarintsSlice,
 )
+from .segmentIO import TermBinEntry
 
 BOUND_EPS = 1e-5
 INF_DOC = 0x7FFFFFFF
 
-_HDR_SIZE = _POST_BLK_HDR_STRUCT.size
-_HDR_UNPACK = _POST_BLK_HDR_STRUCT.unpack_from
-_F16_UNPACK = _F16_STRUCT.unpack_from
-_POS_HDR_SIZE = _POS_HDR_STRUCT.size
-_POS_HDR_UNPACK = _POS_HDR_STRUCT.unpack_from
-
-
-def decodeDeltaVarintsSlice(data: bytes, start: int, end: int) -> list[int]:
-    """Decode delta+varint docIds from a slice of raw postings.bin bytes."""
-    out: list[int] = []
-    append = out.append
-    idx = start
-    prev = 0
-    while idx < end:
-        byte = data[idx]
-        idx += 1
-        if byte < 0x80:
-            prev += byte
-            append(prev)
-        else:
-            res = byte & 0x7F
-            shift = 7
-            while True:
-                b = data[idx]
-                idx += 1
-                res |= (b & 0x7F) << shift
-                if b < 0x80:
-                    break
-                shift += 7
-            prev += res
-            append(prev)
-    return out
-
-
-def decodeVarintsSlice(data: bytes, start: int, end: int) -> list[int]:
-    """Decode unsigned LEB128 varints from a slice of raw bytes."""
-    out: list[int] = []
-    append = out.append
-    idx = start
-    while idx < end:
-        byte = data[idx]
-        idx += 1
-        if byte < 0x80:
-            append(byte)
-        else:
-            res = byte & 0x7F
-            shift = 7
-            while True:
-                b = data[idx]
-                idx += 1
-                res |= (b & 0x7F) << shift
-                if b < 0x80:
-                    break
-                shift += 7
-            append(res)
-    return out
+_HDR_SIZE = POST_BLK_HDR_STRUCT.size
+_HDR_UNPACK = POST_BLK_HDR_STRUCT.unpack_from
+_F16_UNPACK = F16_STRUCT.unpack_from
+_POS_HDR_SIZE = POS_HDR_STRUCT.size
+_POS_HDR_UNPACK = POS_HDR_STRUCT.unpack_from
 
 
 def _parseBlockHeaders(
@@ -125,8 +77,8 @@ def readDocMetaArrays(shardDir: Path) -> tuple[list[float], list[int]]:
     """Load only (authorityScore, totalLength) arrays directly from docmeta.bin."""
     data = (shardDir / "docmeta.bin").read_bytes()
     end = len(data)
-    recSize = _DOCMETA_STRUCT.size
-    unpackRec = _DOCMETA_STRUCT.unpack_from
+    recSize = DOCMETA_STRUCT.size
+    unpackRec = DOCMETA_STRUCT.unpack_from
     auths: list[float] = []
     lens: list[int] = []
     idx = 0

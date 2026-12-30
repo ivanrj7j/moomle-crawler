@@ -175,11 +175,10 @@ def scoreNavAndPenalties(
     isWiki = (
         "wikipedia.org" in host or "wikibooks.org" in host or "wikiversity.org" in host
     )
-    if isWiki and any(
-        ns in (pathLower + ("?" + p.query.lower() if p.query else ""))
-        for ns in _WIKI_BAD_NS
-    ):
-        nsPenalty -= 1.8
+    if isWiki:
+        pathAndQuery = pathLower + ("?" + p.query.lower() if p.query else "")
+        if any(ns in pathAndQuery for ns in _WIKI_BAD_NS):
+            nsPenalty -= 1.8
 
     isUtility = any(bad in pathLower for bad in _UTILITY_BAD_PATHS)
     if isUtility:

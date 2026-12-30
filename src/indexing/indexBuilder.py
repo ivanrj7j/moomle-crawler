@@ -1,10 +1,18 @@
 from __future__ import annotations
 
-import math
-import struct
 from array import array
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+
+from .codec import (
+    F16_STRUCT,
+    bm25fImpact,
+    bm25Idf,
+    decodeDeltaVarints,
+    decodeVarints,
+    encodePostingBlockChunk,
+    encodeVarint,
+)
 
 DEFAULT_FIELD_WEIGHTS: dict[str, float] = {
     "title": 5.0,
@@ -23,90 +31,6 @@ DEFAULT_FIELD_BITS: dict[str, int] = {
     "description": 1 << 4,
     "body": 1 << 5,
 }
-
-_F16_STRUCT = struct.Struct("<e")
-_F16_MAX = 65500.0
-
-
-def encodeVarint(value: int, buf: bytearray) -> None:
-    """Append an unsigned integer as LEB128 varint bytes to buf."""
-    v = value
-    while v >= 0x80:
-        buf.append((v & 0x7F) | 0x80)
-        v >>= 7
-    buf.append(v)
-
-
-def decodeVarint(buf: bytes | bytearray, offset: int) -> tuple[int, int]:
-    """Decode one unsigned LEB128 varint from buf at offset, returning (value, nextOffset)."""
-    result = 0
-    shift = 0
-    idx = offset
-    while True:
-        byte = buf[idx]
-        idx += 1
-        result |= (byte & 0x7F) << shift
-        if byte < 0x80:
-            return result, idx
-        shift += 7
-
-
-def encodeDeltaVarints(values: list[int] | array[int]) -> bytes:
-    """Delta- and varint-encode a non-decreasing sequence of non-negative integers."""
-    buf = bytearray()
-    prev = 0
-    for val in values:
-        delta = val - prev
-        while delta >= 0x80:
-            buf.append((delta & 0x7F) | 0x80)
-            delta >>= 7
-        buf.append(delta)
-        prev = val
-    return bytes(buf)
-
-
-def decodeDeltaVarints(data: bytes | bytearray) -> list[int]:
-    """Decode a byte buffer written by encodeDeltaVarints back into a list of ints."""
-    out: list[int] = []
-    idx = 0
-    end = len(data)
-    prev = 0
-    while idx < end:
-        result = 0
-        shift = 0
-        while True:
-            byte = data[idx]
-            idx += 1
-            result |= (byte & 0x7F) << shift
-            if byte < 0x80:
-                break
-            shift += 7
-        prev += result
-        out.append(prev)
-    return out
-
-
-def _encodeVarintList(values: list[int]) -> bytes:
-    """Varint-encode an arbitrary list of non-negative integers."""
-    buf = bytearray()
-    for val in values:
-        v = val
-        while v >= 0x80:
-            buf.append((v & 0x7F) | 0x80)
-            v >>= 7
-        buf.append(v)
-    return bytes(buf)
-
-
-def _decodeVarintList(data: bytes | bytearray) -> list[int]:
-    """Decode a byte buffer written by _encodeVarintList."""
-    out: list[int] = []
-    idx = 0
-    end = len(data)
-    while idx < end:
-        val, idx = decodeVarint(data, idx)
-        out.append(val)
-    return out
 
 
 @dataclass(slots=True)
@@ -149,11 +73,11 @@ class PostingBlock:
 
     def decodeWeightedTfs(self) -> list[float]:
         """Decode packed float16 field-weighted term frequencies."""
-        return [val for (val,) in _F16_STRUCT.iter_unpack(self.weightedTfsData)]
+        return [val for (val,) in F16_STRUCT.iter_unpack(self.weightedTfsData)]
 
     def decodeFieldMasks(self) -> list[int]:
         """Decode varint-packed per-posting field bitmasks."""
-        return _decodeVarintList(self.fieldMasksData)
+        return decodeVarints(self.fieldMasksData)
 
     def byteSize(self) -> int:
         """Return total encoded payload size in bytes."""
@@ -173,7 +97,7 @@ class PositionList:
     def decode(self) -> list[tuple[int, list[int]]]:
         """Decode into sorted (docId, positions) pairs."""
         docIds = decodeDeltaVarints(self.docIdsData)
-        byteLengths = _decodeVarintList(self.lengthsData)
+        byteLengths = decodeVarints(self.lengthsData)
         out: list[tuple[int, list[int]]] = []
         offset = 0
         for docId, blen in zip(docIds, byteLengths, strict=True):
@@ -379,11 +303,7 @@ class IndexBuilder:
                 startOff = len(posBuf)
                 prev = 0
                 for p in posList:
-                    delta = p - prev
-                    while delta >= 0x80:
-                        posBuf.append((delta & 0x7F) | 0x80)
-                        delta >>= 7
-                    posBuf.append(delta)
+                    encodeVarint(p - prev, posBuf)
                     prev = p
                 posTids.append(tid)
                 posDids.append(docId)
@@ -415,11 +335,7 @@ class IndexBuilder:
         self, idf: float, weightedTf: float, docLength: int, avgDocLength: float
     ) -> float:
         """Compute per-posting BM25F impact score used for Block-Max WAND upper bounds."""
-        if weightedTf <= 0.0 or idf <= 0.0:
-            return 0.0
-        lenNorm = (docLength / avgDocLength) if avgDocLength > 0.0 else 1.0
-        denom = weightedTf + self._k1 * (1.0 - self._b + self._b * lenNorm)
-        return idf * (weightedTf * (self._k1 + 1.0)) / denom
+        return bm25fImpact(idf, weightedTf, docLength, avgDocLength, self._k1, self._b)
 
     @staticmethod
     def _buildCsrOrder(
@@ -560,44 +476,15 @@ class IndexBuilder:
                     (pDocIds[i], pWeighted[i], pMasks[i]) for i in postOrder[start:end]
                 ]
 
-            idf = math.log(1.0 + (docCount - df + 0.5) / (df + 0.5))
+            idf = bm25Idf(docCount, df)
             blocks: list[PostingBlock] = []
             termMaxScore = 0.0
 
             for bStart in range(0, df, blockSize):
                 chunk = entries[bStart : bStart + blockSize]
-                docBuf = bytearray()
-                maskBuf = bytearray()
-                tfBuf = bytearray(len(chunk) * 2)
-                prevDoc = 0
-                blockMax = 0.0
-
-                for posIdx, (docId, wtf, mask) in enumerate(chunk):
-                    # Delta-varint docId
-                    delta = docId - prevDoc
-                    while delta >= 0x80:
-                        docBuf.append((delta & 0x7F) | 0x80)
-                        delta >>= 7
-                    docBuf.append(delta)
-                    prevDoc = docId
-
-                    # Packed float16 weightedTf (clamped to avoid inf overflow; use
-                    # the exact quantized value for Block-Max WAND upper-bound safety).
-                    clampedWtf = _F16_MAX if wtf > _F16_MAX else wtf
-                    _F16_STRUCT.pack_into(tfBuf, posIdx * 2, clampedWtf)
-                    qWtf = _F16_STRUCT.unpack_from(tfBuf, posIdx * 2)[0]
-
-                    # Varint fieldMask
-                    m = mask
-                    while m >= 0x80:
-                        maskBuf.append((m & 0x7F) | 0x80)
-                        m >>= 7
-                    maskBuf.append(m)
-
-                    score = self._bm25fScore(idf, qWtf, docLengths[docId], avgDocLength)
-                    if score > blockMax:
-                        blockMax = score
-
+                docData, tfData, maskData, blockMax = encodePostingBlockChunk(
+                    chunk, docLengths, avgDocLength, idf, self._k1, self._b
+                )
                 if blockMax > termMaxScore:
                     termMaxScore = blockMax
 
@@ -606,9 +493,9 @@ class IndexBuilder:
                         lastDocId=chunk[-1][0],
                         docCount=len(chunk),
                         maxScore=round(blockMax, 6),
-                        docIdsData=bytes(docBuf),
-                        weightedTfsData=bytes(tfBuf),
-                        fieldMasksData=bytes(maskBuf),
+                        docIdsData=docData,
+                        weightedTfsData=tfData,
+                        fieldMasksData=maskData,
                     )
                 )
 
@@ -643,19 +530,9 @@ class IndexBuilder:
                     pDataBuf = bytearray()
                     prevP = 0
                     for pDocId, off, blen in pEntries:
-                        delta = pDocId - prevP
-                        while delta >= 0x80:
-                            pDocBuf.append((delta & 0x7F) | 0x80)
-                            delta >>= 7
-                        pDocBuf.append(delta)
+                        encodeVarint(pDocId - prevP, pDocBuf)
                         prevP = pDocId
-
-                        lv = blen
-                        while lv >= 0x80:
-                            pLenBuf.append((lv & 0x7F) | 0x80)
-                            lv >>= 7
-                        pLenBuf.append(lv)
-
+                        encodeVarint(blen, pLenBuf)
                         pDataBuf.extend(posBytes[off : off + blen])
 
                     positionsOut[term] = PositionList(

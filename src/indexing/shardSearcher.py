@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import math
 import mmap
-import struct
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -11,25 +10,25 @@ from pathlib import Path
 
 from compression import zstd
 
-from src.config import INDEX_SHARDS_DIR, SEARCH_PR_ALPHA, SEARCH_TOP_K
+import src.config as config
 
 from .bmwSearch import evalShardBmw
+from .codec import (
+    DOCSTORE_IDX_STRUCT,
+    TERM_FIXED_STRUCT,
+    TERM_LEN_STRUCT,
+    bm25Idf,
+)
 from .indexBuilder import DEFAULT_FIELD_BITS
 from .postingCursor import PostingCursor, extractPositionsForDocs, readDocMetaArrays
-from .segmentIO import (
-    _DOCSTORE_IDX_STRUCT,
-    _TERM_FIXED_STRUCT,
-    DisplayDoc,
-    TermBinEntry,
-    readSegmentManifest,
-)
+from .segmentIO import DisplayDoc, TermBinEntry, readSegmentManifest
 from .termIndex import TERM_INDEX_FILENAME, TermIndex
 
-_TERM_LEN_UNPACK = struct.Struct("<H").unpack_from
-_TERM_FIXED_SIZE = _TERM_FIXED_STRUCT.size
-_TERM_FIXED_UNPACK = _TERM_FIXED_STRUCT.unpack_from
-_DOCSTORE_IDX_SIZE = _DOCSTORE_IDX_STRUCT.size
-_DOCSTORE_IDX_UNPACK = _DOCSTORE_IDX_STRUCT.unpack_from
+_TERM_LEN_UNPACK = TERM_LEN_STRUCT.unpack_from
+_TERM_FIXED_SIZE = TERM_FIXED_STRUCT.size
+_TERM_FIXED_UNPACK = TERM_FIXED_STRUCT.unpack_from
+_DOCSTORE_IDX_SIZE = DOCSTORE_IDX_STRUCT.size
+_DOCSTORE_IDX_UNPACK = DOCSTORE_IDX_STRUCT.unpack_from
 
 _BIT_LABELS: list[tuple[int, str]] = [
     (DEFAULT_FIELD_BITS["title"], "T"),
@@ -95,7 +94,7 @@ def _scanTermsBinFast(
 class ShardSearcher:
     """Read-only searcher across authority-sorted horizontal shards using exact Block-Max WAND."""
 
-    def __init__(self, shardsRoot: str | Path = INDEX_SHARDS_DIR):
+    def __init__(self, shardsRoot: str | Path = config.INDEX_SHARDS_DIR):
         self._shardsRoot = Path(shardsRoot)
         self._shardDirs = sorted(
             p
@@ -219,15 +218,13 @@ class ShardSearcher:
     def computeGlobalIdf(self, globalDf: dict[str, int]) -> dict[str, float]:
         """Compute global BM25F IDF values matching SegmentMerger."""
         n = self._totalDocs
-        return {
-            t: math.log(1.0 + (n - df + 0.5) / (df + 0.5)) for t, df in globalDf.items()
-        }
+        return {t: bm25Idf(n, df) for t, df in globalDf.items()}
 
     def searchCandidates(
         self,
         queryTokens: list[str],
-        topK: int = SEARCH_TOP_K,
-        prAlpha: float = SEARCH_PR_ALPHA,
+        topK: int = config.SEARCH_TOP_K,
+        prAlpha: float = config.SEARCH_PR_ALPHA,
         termHitsByShard: list[dict[str, TermBinEntry]] | None = None,
         globalIdf: dict[str, float] | None = None,
     ) -> tuple[list[SearchCandidate], dict]:

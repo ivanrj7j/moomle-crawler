@@ -6,17 +6,18 @@ import struct
 from bisect import bisect_right
 from pathlib import Path
 
-from src.config import TERM_INDEX_STRIDE
+import src.config as config
 
-from .segmentIO import _TERM_FIXED_STRUCT, TermBinEntry
+from .codec import TERM_FIXED_STRUCT, TERM_LEN_STRUCT
+from .segmentIO import TermBinEntry
 
 _MAGIC = b"MTIX"
 _VERSION = 1
 _HDR_STRUCT = struct.Struct("<4sIII")
-_TERM_LEN_STRUCT = struct.Struct("<H")
-_TERM_LEN_UNPACK = _TERM_LEN_STRUCT.unpack_from
-_TERM_FIXED_SIZE = _TERM_FIXED_STRUCT.size
-_TERM_FIXED_UNPACK = _TERM_FIXED_STRUCT.unpack_from
+_TERM_LEN_STRUCT = TERM_LEN_STRUCT
+_TERM_LEN_UNPACK = TERM_LEN_STRUCT.unpack_from
+_TERM_FIXED_SIZE = TERM_FIXED_STRUCT.size
+_TERM_FIXED_UNPACK = TERM_FIXED_STRUCT.unpack_from
 _ANCHOR_OFF_STRUCT = struct.Struct("<Q")
 _ANCHOR_OFF_UNPACK = _ANCHOR_OFF_STRUCT.unpack_from
 
@@ -24,14 +25,16 @@ TERM_INDEX_FILENAME = "terms.idx"
 
 
 def buildShardTermIndex(
-    shardDir: str | Path, stride: int = TERM_INDEX_STRIDE
+    shardDir: str | Path, stride: int | None = None
 ) -> dict[str, int]:
     """Build a compact sparse sorted-block index (terms.idx) over a shard's terms.bin.
 
     Mirrors Lucene's .tip -> .tim two-tier dictionary: one anchor byte string and
     terms.bin offset is recorded every `stride` terms so runtime lookups run via
-    C-speed bisect + a tiny mmap block scan instead of scanning all 2.6M terms.
+    C-speed bisect + a tiny mmap block scan instead of scanning the full dictionary.
     """
+    if stride is None:
+        stride = config.TERM_INDEX_STRIDE
     if stride <= 0:
         raise ValueError("stride must be positive")
 

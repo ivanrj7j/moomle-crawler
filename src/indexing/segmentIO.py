@@ -1,21 +1,21 @@
 from __future__ import annotations
 
 import json
-import struct
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from compression import zstd
 
+from .codec import (
+    DOCMETA_STRUCT,
+    DOCSTORE_IDX_STRUCT,
+    POS_HDR_STRUCT,
+    POST_BLK_HDR_STRUCT,
+    TERM_FIXED_STRUCT,
+    TERM_LEN_STRUCT,
+)
 from .indexBuilder import DocMeta, IndexSegment, PositionList, PostingBlock, TermInfo
-
-# Fixed binary headers (little-endian) shared between SegmentWriterWorker & SegmentMerger.
-_TERM_FIXED_STRUCT = struct.Struct("<IIffQIIQI")
-_POST_BLK_HDR_STRUCT = struct.Struct("<IHfIII")
-_POS_HDR_STRUCT = struct.Struct("<III")
-_DOCMETA_STRUCT = struct.Struct("<16sdIHHHHHIB")
-_DOCSTORE_IDX_STRUCT = struct.Struct("<QI")
 
 DOCSTORE_BLOCK_SIZE = 32
 
@@ -77,7 +77,7 @@ def writeDocStore(
             )
             df.write(compressed)
             blen = len(compressed)
-            ix.write(_DOCSTORE_IDX_STRUCT.pack(offset, blen))
+            ix.write(DOCSTORE_IDX_STRUCT.pack(offset, blen))
             offset += blen
     return offset
 
@@ -89,8 +89,8 @@ def readDocStoreRecord(
     blockIdx = docId // blockSize
     inBlockIdx = docId % blockSize
     with (segDir / "docstore.idx").open("rb") as ix:
-        ix.seek(blockIdx * _DOCSTORE_IDX_STRUCT.size)
-        offset, blen = _DOCSTORE_IDX_STRUCT.unpack(ix.read(_DOCSTORE_IDX_STRUCT.size))
+        ix.seek(blockIdx * DOCSTORE_IDX_STRUCT.size)
+        offset, blen = DOCSTORE_IDX_STRUCT.unpack(ix.read(DOCSTORE_IDX_STRUCT.size))
     with (segDir / "docstore.bin").open("rb") as df:
         df.seek(offset)
         raw = zstd.decompress(df.read(blen))
@@ -106,11 +106,11 @@ def readDocStoreRecord(
 
 def iterDocStoreRecords(segDir: Path) -> Iterator[DisplayDoc]:
     """Stream all DisplayDoc records sequentially from docstore.bin (decompresses each block once)."""
-    idxSize = _DOCSTORE_IDX_STRUCT.size
+    idxSize = DOCSTORE_IDX_STRUCT.size
     idxData = (segDir / "docstore.idx").read_bytes()
     with (segDir / "docstore.bin").open("rb") as df:
         for pos in range(0, len(idxData), idxSize):
-            offset, blen = _DOCSTORE_IDX_STRUCT.unpack_from(idxData, pos)
+            offset, blen = DOCSTORE_IDX_STRUCT.unpack_from(idxData, pos)
             df.seek(offset)
             raw = zstd.decompress(df.read(blen))
             for line in raw.splitlines():
@@ -130,7 +130,7 @@ def writeDocMeta(docs: list[DocMeta], outDir: Path) -> None:
             fl = d.fieldLengths
             langBytes = d.lang.encode("utf-8")[:255]
             f.write(
-                _DOCMETA_STRUCT.pack(
+                DOCMETA_STRUCT.pack(
                     d.urlHash.ljust(16, b"\x00")[:16],
                     d.authorityScore,
                     d.totalLength,
@@ -150,7 +150,7 @@ def writeDocMeta(docs: list[DocMeta], outDir: Path) -> None:
 def readDocMeta(segDir: Path) -> list[DocMeta]:
     """Read all DocMeta records sequentially from docmeta.bin."""
     out: list[DocMeta] = []
-    recSize = _DOCMETA_STRUCT.size
+    recSize = DOCMETA_STRUCT.size
     data = (segDir / "docmeta.bin").read_bytes()
     idx = 0
     end = len(data)
@@ -167,7 +167,7 @@ def readDocMeta(segDir: Path) -> list[DocMeta]:
             descLen,
             bodyLen,
             langLen,
-        ) = _DOCMETA_STRUCT.unpack_from(data, idx)
+        ) = DOCMETA_STRUCT.unpack_from(data, idx)
         idx += recSize
         lang = data[idx : idx + langLen].decode("utf-8") if langLen else ""
         idx += langLen
@@ -197,7 +197,7 @@ def packPostingBlocks(blocks: list[PostingBlock]) -> bytes:
     buf = bytearray()
     for blk in blocks:
         buf.extend(
-            _POST_BLK_HDR_STRUCT.pack(
+            POST_BLK_HDR_STRUCT.pack(
                 blk.lastDocId,
                 blk.docCount,
                 blk.maxScore,
@@ -214,12 +214,12 @@ def packPostingBlocks(blocks: list[PostingBlock]) -> bytes:
 
 def unpackPostingBlocks(data: bytes, blockCount: int) -> list[PostingBlock]:
     """Deserialize blockCount PostingBlocks from a slice of postings.bin."""
-    hdrSize = _POST_BLK_HDR_STRUCT.size
+    hdrSize = POST_BLK_HDR_STRUCT.size
     blocks: list[PostingBlock] = []
     idx = 0
     for _ in range(blockCount):
         lastDocId, docCount, maxScore, docLen, tfLen, maskLen = (
-            _POST_BLK_HDR_STRUCT.unpack_from(data, idx)
+            POST_BLK_HDR_STRUCT.unpack_from(data, idx)
         )
         idx += hdrSize
         docIdsData = data[idx : idx + docLen]
@@ -243,7 +243,7 @@ def unpackPostingBlocks(data: bytes, blockCount: int) -> list[PostingBlock]:
 
 def packPositionList(posList: PositionList) -> bytes:
     """Serialize a term's PositionList for positions.bin."""
-    hdr = _POS_HDR_STRUCT.pack(
+    hdr = POS_HDR_STRUCT.pack(
         len(posList.docIdsData),
         len(posList.lengthsData),
         len(posList.positionsData),
@@ -253,8 +253,8 @@ def packPositionList(posList: PositionList) -> bytes:
 
 def unpackPositionList(data: bytes) -> PositionList:
     """Deserialize a single PositionList from a slice of positions.bin."""
-    hdrSize = _POS_HDR_STRUCT.size
-    docLen, lenLen, posLen = _POS_HDR_STRUCT.unpack_from(data, 0)
+    hdrSize = POS_HDR_STRUCT.size
+    docLen, lenLen, posLen = POS_HDR_STRUCT.unpack_from(data, 0)
     idx = hdrSize
     docIdsData = data[idx : idx + docLen]
     idx += docLen
@@ -280,10 +280,10 @@ def writeTermEntry(
 ) -> None:
     """Write one sorted dictionary record to terms.bin."""
     termBytes = term.encode("utf-8")
-    f.write(struct.pack("<H", len(termBytes)))
+    f.write(TERM_LEN_STRUCT.pack(len(termBytes)))
     f.write(termBytes)
     f.write(
-        _TERM_FIXED_STRUCT.pack(
+        TERM_FIXED_STRUCT.pack(
             info.docFreq,
             info.totalTf,
             info.idf,
@@ -299,14 +299,13 @@ def writeTermEntry(
 
 def iterTermsBin(segDir: Path) -> Iterator[TermBinEntry]:
     """Stream sorted TermBinEntry headers sequentially from terms.bin."""
-    fixedSize = _TERM_FIXED_STRUCT.size
-    u16 = struct.Struct("<H")
+    fixedSize = TERM_FIXED_STRUCT.size
     with (segDir / "terms.bin").open("rb") as f:
         while True:
             lenRaw = f.read(2)
             if not lenRaw:
                 break
-            (termLen,) = u16.unpack(lenRaw)
+            (termLen,) = TERM_LEN_STRUCT.unpack(lenRaw)
             term = f.read(termLen).decode("utf-8")
             (
                 docFreq,
@@ -318,7 +317,7 @@ def iterTermsBin(segDir: Path) -> Iterator[TermBinEntry]:
                 blockCount,
                 posOffset,
                 posByteLen,
-            ) = _TERM_FIXED_STRUCT.unpack(f.read(fixedSize))
+            ) = TERM_FIXED_STRUCT.unpack(f.read(fixedSize))
             yield TermBinEntry(
                 term=term,
                 docFreq=docFreq,

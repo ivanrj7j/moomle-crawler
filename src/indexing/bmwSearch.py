@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import heapq
 
-from .indexBuilder import _F16_STRUCT
+from .codec import F16_STRUCT
 from .postingCursor import BOUND_EPS, INF_DOC, PostingCursor
 
-_F16_UNPACK = _F16_STRUCT.unpack_from
+_F16_UNPACK = F16_STRUCT.unpack_from
 
 
 def _considerHeap(

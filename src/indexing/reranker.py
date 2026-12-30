@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
-from src.config import SEARCH_HOST_CAP, SEARCH_PR_ALPHA, SEARCH_RESULTS_LIMIT
+import src.config as config
 
 from .segmentIO import DisplayDoc
 from .shardSearcher import SearchCandidate, formatFieldMask
@@ -103,13 +103,15 @@ def _scorePhrase(
     elif (tb := _bigramHitRatio(titleToks, queryTokens)) > 0:
         boost += 1.5 * tb
         flags.append(f"TB:{tb:.1f}")
-    if all(t in set(titleToks) for t in contentTokens):
+    titleSet = set(titleToks)
+    if all(t in titleSet for t in contentTokens):
         boost += 0.9
         flags.append("TC")
 
     n = len(queryTokens)
-    posSets = {t: set(docPos[t]) for t in set(queryTokens) if t in docPos}
-    exactBody = all(t in posSets for t in set(queryTokens)) and any(
+    querySet = set(queryTokens)
+    posSets = {t: set(docPos[t]) for t in querySet if t in docPos}
+    exactBody = all(t in posSets for t in querySet) and any(
         all((p0 + off) in posSets[queryTokens[off]] for off in range(1, n))
         for p0 in docPos[queryTokens[0]]
     )
@@ -141,8 +143,8 @@ class Reranker:
     def __init__(
         self,
         tokenizer: Tokenizer | None = None,
-        prAlpha: float = SEARCH_PR_ALPHA,
-        hostCap: int | None = SEARCH_HOST_CAP,
+        prAlpha: float = config.SEARCH_PR_ALPHA,
+        hostCap: int | None = config.SEARCH_HOST_CAP,
         useDedup: bool = True,
         useNavAndNs: bool = True,
         usePhrase: bool = True,
@@ -161,7 +163,7 @@ class Reranker:
         candidates: list[SearchCandidate],
         displayDocs: list[DisplayDoc],
         posData: dict[tuple[str, int], dict[str, list[int]]] | None = None,
-        topK: int = SEARCH_RESULTS_LIMIT,
+        topK: int = config.SEARCH_RESULTS_LIMIT,
     ) -> tuple[list[SearchResult], dict]:
         """Score, deduplicate, and diversity-cap candidates into final Top-K SearchResults."""
         qLower = query.strip().lower()

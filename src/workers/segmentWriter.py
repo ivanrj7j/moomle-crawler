@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,17 +26,21 @@ class SegmentWriterWorker(Worker):
         blockSize: int = 128,
         includePositions: bool = True,
         dedupContentHash: bool = True,
+        maxSeenHashes: int = 200_000,
         segmentPrefix: str = "seg",
     ):
         """Initialize the buffered LSM segment writer around IndexBuilder."""
         super().__init__(concurrency=1)
         if segmentDocs <= 0:
             raise ValueError("segmentDocs must be positive")
+        if maxSeenHashes < 0:
+            raise ValueError("maxSeenHashes must be non-negative")
 
         self._outputDir = Path(outputDir)
         self._segmentDocs = segmentDocs
         self._segmentPrefix = segmentPrefix
         self._dedupContentHash = dedupContentHash
+        self._maxSeenHashes = maxSeenHashes
         self._builder = IndexBuilder(
             blockSize=blockSize,
             includePositions=includePositions,
@@ -46,7 +51,7 @@ class SegmentWriterWorker(Worker):
         )
         self.writtenSegments: list[Path] = []
         self._displayByHash: dict[bytes, DisplayDoc] = {}
-        self._seenContentHashes: set[bytes] = set()
+        self._seenContentHashes: OrderedDict[bytes, None] = OrderedDict()
         self._segmentIndex = 0
 
         self.docsIndexed = 0
@@ -113,11 +118,14 @@ class SegmentWriterWorker(Worker):
 
     def _addAndMaybeFlushSync(self, doc: TokenizedDocument) -> Path | None:
         """Dedup, add one tokenized document, and flush when segmentDocs is reached."""
-        if self._dedupContentHash and doc.contentHash:
+        if self._dedupContentHash and self._maxSeenHashes > 0 and doc.contentHash:
             if doc.contentHash in self._seenContentHashes:
+                self._seenContentHashes.move_to_end(doc.contentHash)
                 self.skippedDuplicates += 1
                 return None
-            self._seenContentHashes.add(doc.contentHash)
+            self._seenContentHashes[doc.contentHash] = None
+            while len(self._seenContentHashes) > self._maxSeenHashes:
+                self._seenContentHashes.popitem(last=False)
 
         self._builder.addDocument(
             urlHash=doc.urlHash,
