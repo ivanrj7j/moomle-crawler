@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import mmap
 import struct
 import time
 from collections import defaultdict
@@ -144,6 +145,12 @@ class ShardSearcher:
             for d in self._shardDirs
         ]
         self._docStoreFiles = [(d / "docstore.bin").open("rb") for d in self._shardDirs]
+        self._docStoreMmaps: list[mmap.mmap | None] = [
+            mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            if (d / "docstore.bin").stat().st_size > 0
+            else None
+            for d, f in zip(self._shardDirs, self._docStoreFiles, strict=True)
+        ]
         self._termIndices: list[TermIndex | None] = [
             TermIndex(d) if (d / TERM_INDEX_FILENAME).is_file() else None
             for d in self._shardDirs
@@ -162,10 +169,13 @@ class ShardSearcher:
         return list(self._shardNames)
 
     def close(self) -> None:
-        """Close all open shard file handles."""
+        """Close all open shard file handles and memory mappings."""
         for ti in self._termIndices:
             if ti is not None:
                 ti.close()
+        for mm in self._docStoreMmaps:
+            if mm is not None:
+                mm.close()
         for f in (*self._postFiles, *self._posFiles, *self._docStoreFiles):
             if f is not None:
                 f.close()
@@ -368,32 +378,32 @@ class ShardSearcher:
         return dict(posData), (time.perf_counter() - t0) * 1000.0, bytesRead
 
     def hydrate(self, candidates: list[SearchCandidate]) -> list[DisplayDoc]:
-        """Hydrate DisplayDocs from docstore.bin, decompressing each shared block once."""
+        """Hydrate DisplayDocs via mmap, grouped by block, JSON-parsing only requested rows."""
         if not candidates:
             return []
-        blockCache: dict[tuple[int, int], list[dict]] = {}
-        out: list[DisplayDoc] = []
-        for c in candidates:
-            sIdx, docId, bs = c.shardIdx, c.docId, self._blockSizes[c.shardIdx]
-            blockIdx, inBlock = docId // bs, docId % bs
-            key = (sIdx, blockIdx)
-            blockObjs = blockCache.get(key)
-            if blockObjs is None:
-                offset, blen = _DOCSTORE_IDX_UNPACK(
-                    self._idxData[sIdx], blockIdx * _DOCSTORE_IDX_SIZE
-                )
-                df = self._docStoreFiles[sIdx]
-                df.seek(offset)
-                raw = zstd.decompress(df.read(blen))
-                blockObjs = [json.loads(line) for line in raw.splitlines()]
-                blockCache[key] = blockObjs
-            obj = blockObjs[inBlock]
-            out.append(
-                DisplayDoc(
+
+        groups: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+        for outIdx, c in enumerate(candidates):
+            bs = self._blockSizes[c.shardIdx]
+            groups[(c.shardIdx, c.docId // bs)].append((outIdx, c.docId % bs))
+
+        out: list[DisplayDoc | None] = [None] * len(candidates)
+        for sIdx, blkIdx in sorted(groups):
+            mm = self._docStoreMmaps[sIdx]
+            if mm is None:
+                continue
+            offset, blen = _DOCSTORE_IDX_UNPACK(
+                self._idxData[sIdx], blkIdx * _DOCSTORE_IDX_SIZE
+            )
+            with memoryview(mm)[offset : offset + blen] as compView:
+                lines = zstd.decompress(compView).splitlines()
+            for outIdx, inBlock in groups[(sIdx, blkIdx)]:
+                obj = json.loads(lines[inBlock])
+                out[outIdx] = DisplayDoc(
                     url=obj["url"],
                     title=obj["title"],
                     snippet=obj["snippet"],
                     lang=obj.get("lang", ""),
                 )
-            )
-        return out
+
+        return out  # type: ignore[return-value]

@@ -17,7 +17,7 @@ _POS_HDR_STRUCT = struct.Struct("<III")
 _DOCMETA_STRUCT = struct.Struct("<16sdIHHHHHIB")
 _DOCSTORE_IDX_STRUCT = struct.Struct("<QI")
 
-DOCSTORE_BLOCK_SIZE = 128
+DOCSTORE_BLOCK_SIZE = 32
 
 
 @dataclass(slots=True)
