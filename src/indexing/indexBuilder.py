@@ -47,7 +47,7 @@ class DocMeta:
 
 @dataclass(slots=True)
 class TermInfo:
-    """Dictionary entry statistics corresponding to terms.fst."""
+    """Dictionary entry statistics corresponding to terms.bin and terms.idx."""
 
     term: str
     docFreq: int
@@ -58,7 +58,7 @@ class TermInfo:
 
 @dataclass(slots=True)
 class PostingBlock:
-    """Byte-packed block (default 128 docs) ready for SIMD-BP128 + Block-Max WAND."""
+    """Byte-packed block (default 128 docs) using LEB128 varints and float16 for Block-Max WAND."""
 
     lastDocId: int
     docCount: int

@@ -22,8 +22,7 @@ from src.workers import (
     RequesterWorker,
 )
 
-targetDownloads = 10000
-runLabel = "c125-w125"
+runLabel = f"c{config.REQUESTER_CONCURRENCY}-w{config.FAST_WINDOW}"
 requesterConcurrency = config.REQUESTER_CONCURRENCY
 parserConcurrency = config.PARSER_CONCURRENCY
 frontQueueCount = 3
@@ -151,7 +150,7 @@ async def reportProgress(
     kafkaURLWorker: KafkaWorker | None = None,
     kafkaConsumerWorker: KafkaURLConsumerWorker | None = None,
     tuiApp: MoomleTUI | None = None,
-    target: int | None = targetDownloads,
+    target: int | None = None,
 ) -> None:
     """Print/log a compact progress line and optionally push the payload to MoomleTUI."""
     # Keep log writes at reportInterval (2.0s), but refresh TUI more frequently.

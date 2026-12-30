@@ -4,19 +4,8 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Static
 
+from ...runtime import formatBytes as _formatBytes
 from ..widgets import BrailleGraph
-
-
-def _formatBytes(numBytes: int) -> str:
-    """Format byte counts concisely using binary units."""
-    if numBytes >= 1024 * 1024 * 1024:
-        return f"{numBytes / (1024 * 1024 * 1024):.2f} GB"
-    if numBytes >= 1024 * 1024:
-        return f"{numBytes / (1024 * 1024):.1f} MB"
-    if numBytes >= 1024:
-        return f"{numBytes / 1024:.1f} KB"
-    return f"{numBytes} B"
-
 
 _DEFAULT_DB_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("pending", "PENDING  ", "#ffd000"),
@@ -100,7 +89,7 @@ class ResourceTab(Horizontal):
                     w = Static(f"[#8c7d76]{label} :[/] --", classes="kv-line")
                     self._dbLines[key] = w
                     yield w
-                totalLabel = f"{'TOTAL':<{len(self._dbFields[0][1])}}"
+                totalLabel = self._totalLabel()
                 totalWidget = Static(
                     f"[#8c7d76]{totalLabel} :[/] --", classes="kv-line"
                 )
@@ -175,6 +164,11 @@ class ResourceTab(Horizontal):
             else:
                 self._diskGraph.setReadout("[#8c7d76]--[/]")
 
+    def _totalLabel(self) -> str:
+        """Return the TOTAL label padded to match dbFields width (safe when empty)."""
+        width = len(self._dbFields[0][1]) if self._dbFields else len("TOTAL")
+        return f"{'TOTAL':<{width}}"
+
     def _setS3Line(self, key: str, text: str) -> None:
         """Create or update a line inside the SEAWEEDFS side panel."""
         if self._s3Container is None:
@@ -199,7 +193,7 @@ class ResourceTab(Horizontal):
                 else:
                     valMarkup = f"[{color}][bold]{count:,}[/][/]"
                 self._dbLines[key].update(f"[#8c7d76]{label} :[/] {valMarkup}")
-            totalLabel = f"{'TOTAL':<{len(self._dbFields[0][1])}}"
+            totalLabel = self._totalLabel()
             self._dbLines["total"].update(
                 f"[#8c7d76]{totalLabel} :[/] [bold]{total:,}[/]"
             )

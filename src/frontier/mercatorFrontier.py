@@ -82,10 +82,6 @@ class MercatorFrontier:
     def hostMapCount(self) -> int:
         return len(self.hostMap)
 
-    def hostCount(self, host: str) -> int:
-        """Return the number of URLs currently queued in MercatorFrontier for host."""
-        return self._hostQueueCounts.get(host, 0)
-
     def push(
         self,
         url: str,

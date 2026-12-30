@@ -54,8 +54,8 @@ class AuthorityRankScorer:
 
     def __init__(
         self,
-        edgesDir: str | Path = "data/pagerank/edges",
-        outputPath: str | Path = "data/pagerank/ranks.parquet",
+        edgesDir: str | Path = config.PAGERANK_EDGES_DIR,
+        outputPath: str | Path = config.PAGERANK_RANKS_PATH,
         damping: float = 0.85,
         maxIterations: int = 50,
         tolerance: float = 1e-6,
@@ -103,6 +103,11 @@ class AuthorityRankScorer:
             return self._edgesDir.as_posix()
         return f"{self._edgesDir.as_posix()}/*.parquet"
 
+    @staticmethod
+    def _escapeSqlPath(value: str) -> str:
+        """Escape single quotes inside filesystem paths embedded in DuckDB SQL."""
+        return value.replace("'", "''")
+
     def compute(self) -> dict:
         """Run DuckDB power iteration over Parquet edge shards and write ranks.parquet."""
         t0 = time.perf_counter()
@@ -110,10 +115,12 @@ class AuthorityRankScorer:
         tempDir = self._outputPath.parent / ".duckdb_tmp"
         tempDir.mkdir(parents=True, exist_ok=True)
 
-        globPattern = self._edgesGlob()
+        globPattern = self._escapeSqlPath(self._edgesGlob())
+        escapedOut = self._escapeSqlPath(self._outputPath.as_posix())
+        escapedTemp = self._escapeSqlPath(tempDir.as_posix())
         con = duckdb.connect()
         try:
-            con.execute(f"SET temp_directory = '{tempDir.as_posix()}'")
+            con.execute(f"SET temp_directory = '{escapedTemp}'")
             if self._threads is not None and self._threads > 0:
                 con.execute(f"SET threads = {self._threads}")
 
@@ -245,7 +252,7 @@ class AuthorityRankScorer:
                             0::INTEGER AS outDegree,
                             0::BIGINT AS dofollowInLinks
                         WHERE false
-                    ) TO '{self._outputPath.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)
+                    ) TO '{escapedOut}' (FORMAT PARQUET, COMPRESSION ZSTD)
                     """
                 )
                 return {
@@ -440,7 +447,7 @@ class AuthorityRankScorer:
                 """
             )
             con.execute(
-                f"COPY scores TO '{self._outputPath.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                f"COPY scores TO '{escapedOut}' (FORMAT PARQUET, COMPRESSION ZSTD)"
             )
             topRows = con.execute(
                 """

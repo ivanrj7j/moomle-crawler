@@ -154,10 +154,6 @@ class URLFrontier:
         """Return the canonical deduplication key used in frontier.seen for url."""
         return self._parseKeyAndNetloc(url)[0]
 
-    def _seenKey(self, url: str) -> str:
-        """Normalize scheme, www., default port, trailing slash, and tracking params while keeping paths exact."""
-        return self._parseKeyAndNetloc(url)[0]
-
     def push(self, url: str, priority: int = 0) -> bool:
         """Deduplicate url and route it to MercatorFrontier (if 429'd) or the fast queue.
 

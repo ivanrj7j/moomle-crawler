@@ -15,7 +15,6 @@ class KafkaMonitor:
         defaultTopics: tuple[str, ...] = (
             config.KAFKA_URLS_TOPIC,
             config.KAFKA_RAW_PAGES_TOPIC,
-            "parsed-documents",
         ),
         consumerGroups: dict[str, str] | None = None,
     ):

@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+import src.config as config
+
 from .authorityKey import (
     DEFAULT_RULES_PATH,
     AuthorityRules,
@@ -31,7 +33,7 @@ class EdgeBuilder:
 
     def __init__(
         self,
-        outputDir: str | Path = "data/pagerank/edges",
+        outputDir: str | Path = config.PAGERANK_EDGES_DIR,
         flushEdgeThreshold: int = 500_000,
         includeSelfLoops: bool = False,
         compression: str = "zstd",

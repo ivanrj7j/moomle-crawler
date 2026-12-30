@@ -180,10 +180,6 @@ class URLParser:
         parsed = urlparse(url)
         return bool(parsed.scheme and parsed.netloc)
 
-    def _isRelative(self, url: str) -> bool:
-        """Return True if the URL is missing a scheme or netloc."""
-        return not self._isAbsolute(url)
-
     def _hasValidBase(self, url: str) -> bool:
         """Cache base-URL validity for the active page URL to avoid repeated urlparse() calls."""
         if self._cachedBase is not None and self._cachedBase[0] == url:

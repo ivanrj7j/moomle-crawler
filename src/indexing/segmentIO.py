@@ -338,7 +338,7 @@ def writeSegmentFiles(
     outDir: str | Path,
     shardId: int | None = None,
 ) -> dict[str, int]:
-    """Persist an IndexSegment + matching displayDocs to a directory atomically by convention."""
+    """Persist an IndexSegment + matching pre-aligned displayDocs to a directory."""
     target = Path(outDir)
     target.mkdir(parents=True, exist_ok=True)
 
