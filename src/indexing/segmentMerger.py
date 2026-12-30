@@ -9,16 +9,14 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from .indexBuilder import DocMeta, TermInfo
+from .indexBuilder import DocMeta, TermInfo, decodeDeltaVarints
 from .segmentIO import (
     DOCSTORE_BLOCK_SIZE,
     DisplayDoc,
     TermBinEntry,
+    iterDocStoreRecords,
     iterTermsBin,
-    packPositionList,
-    packPostingBlocks,
     readDocMeta,
-    readDocStoreRecord,
     readSegmentManifest,
     unpackPositionList,
     unpackPostingBlocks,
@@ -29,6 +27,28 @@ from .segmentIO import (
 
 _F16_STRUCT = struct.Struct("<e")
 _F16_MAX = 65500.0
+_POST_BLK_HDR_STRUCT = struct.Struct("<IHfIII")
+_POS_HDR_STRUCT = struct.Struct("<III")
+_MERGE_LOG_INTERVAL = 100_000
+
+
+def _decodeVarintSeq(data: bytes) -> list[int]:
+    """Decode unsigned LEB128 varints into a list of ints."""
+    out: list[int] = []
+    idx = 0
+    end = len(data)
+    while idx < end:
+        val = 0
+        shift = 0
+        while True:
+            byte = data[idx]
+            idx += 1
+            val |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                break
+            shift += 7
+        out.append(val)
+    return out
 
 
 def _bm25fImpact(
@@ -56,11 +76,13 @@ def _packMergedPostingBlocks(
     b: float,
     blockSize: int,
 ) -> tuple[bytes, int, float]:
-    """Pack sorted (shardDocId, qWtf, fieldMask) postings into BMW 128-doc blocks."""
-    from .indexBuilder import PostingBlock
-
-    blocks: list[PostingBlock] = []
+    """Pack sorted (shardDocId, qWtf, fieldMask) postings directly into postings.bin bytes."""
+    out = bytearray()
+    blockCount = 0
     termMax = 0.0
+    f16PackInto = _F16_STRUCT.pack_into
+    f16UnpackFrom = _F16_STRUCT.unpack_from
+    hdrPack = _POST_BLK_HDR_STRUCT.pack
 
     for start in range(0, len(entries), blockSize):
         chunk = entries[start : start + blockSize]
@@ -79,8 +101,8 @@ def _packMergedPostingBlocks(
             prevDoc = docId
 
             clamped = _F16_MAX if wtf > _F16_MAX else wtf
-            _F16_STRUCT.pack_into(tfBuf, posIdx * 2, clamped)
-            qWtf = _F16_STRUCT.unpack_from(tfBuf, posIdx * 2)[0]
+            f16PackInto(tfBuf, posIdx * 2, clamped)
+            qWtf = f16UnpackFrom(tfBuf, posIdx * 2)[0]
 
             m = mask
             while m >= 0x80:
@@ -95,30 +117,32 @@ def _packMergedPostingBlocks(
         if blockMax > termMax:
             termMax = blockMax
 
-        blocks.append(
-            PostingBlock(
-                lastDocId=chunk[-1][0],
-                docCount=len(chunk),
-                maxScore=round(blockMax, 6),
-                docIdsData=bytes(docBuf),
-                weightedTfsData=bytes(tfBuf),
-                fieldMasksData=bytes(maskBuf),
+        out.extend(
+            hdrPack(
+                chunk[-1][0],
+                len(chunk),
+                round(blockMax, 6),
+                len(docBuf),
+                len(tfBuf),
+                len(maskBuf),
             )
         )
+        out.extend(docBuf)
+        out.extend(tfBuf)
+        out.extend(maskBuf)
+        blockCount += 1
 
-    return packPostingBlocks(blocks), len(blocks), round(termMax, 6)
+    return bytes(out), blockCount, round(termMax, 6)
 
 
-def _packMergedPositionList(entries: list[tuple[int, list[int]]]) -> bytes:
-    """Pack sorted (shardDocId, positions) entries into a single serialized PositionList."""
-    from .indexBuilder import PositionList, encodeDeltaVarints
-
+def _packMergedPositionRaw(entries: list[tuple[int, bytes]]) -> bytes:
+    """Pack sorted (shardDocId, rawDeltaVarintPosBytes) without decoding inner positions."""
     docBuf = bytearray()
     lenBuf = bytearray()
     dataBuf = bytearray()
     prevDoc = 0
 
-    for docId, pList in entries:
+    for docId, rawChunk in entries:
         delta = docId - prevDoc
         while delta >= 0x80:
             docBuf.append((delta & 0x7F) | 0x80)
@@ -126,22 +150,18 @@ def _packMergedPositionList(entries: list[tuple[int, list[int]]]) -> bytes:
         docBuf.append(delta)
         prevDoc = docId
 
-        if len(pList) > 1:
-            pList.sort()
-        chunk = encodeDeltaVarints(pList)
-        lv = len(chunk)
+        lv = len(rawChunk)
         while lv >= 0x80:
             lenBuf.append((lv & 0x7F) | 0x80)
             lv >>= 7
         lenBuf.append(lv)
-        dataBuf.extend(chunk)
+        dataBuf.extend(rawChunk)
 
-    return packPositionList(
-        PositionList(
-            docIdsData=bytes(docBuf),
-            lengthsData=bytes(lenBuf),
-            positionsData=bytes(dataBuf),
-        )
+    return (
+        _POS_HDR_STRUCT.pack(len(docBuf), len(lenBuf), len(dataBuf))
+        + docBuf
+        + lenBuf
+        + dataBuf
     )
 
 
@@ -156,6 +176,7 @@ class SegmentMerger:
         blockSize: int = 128,
         k1: float = 1.2,
         b: float = 0.75,
+        progressInterval: int = _MERGE_LOG_INTERVAL,
     ):
         """Configure input segment directory, output shard root, and shard count."""
         if shardCount <= 0:
@@ -169,6 +190,7 @@ class SegmentMerger:
         self._blockSize = blockSize
         self._k1 = float(k1)
         self._b = float(b)
+        self._progressInterval = progressInterval
 
     def _discoverSegments(self) -> list[Path]:
         """Return sorted list of valid flushed segment directories."""
@@ -199,15 +221,12 @@ class SegmentMerger:
         # 1. Load all DocMeta records across segments and assign global authority-sorted
         #    (shardId, shardDocId) so high-authority documents sit at the front of every shard.
         allRefs: list[tuple[int, int, DocMeta]] = []
-        fieldSums: Counter[str] = Counter()
         totalLengthSum = 0
 
         for segIdx, segDir in enumerate(segDirs):
             docs = readDocMeta(segDir)
             for localDocId, meta in enumerate(docs):
                 allRefs.append((segIdx, localDocId, meta))
-                for fname, flen in meta.fieldLengths.items():
-                    fieldSums[fname] += flen
                 totalLengthSum += meta.totalLength
 
         totalDocs = len(allRefs)
@@ -218,7 +237,6 @@ class SegmentMerger:
         shardDocLengths: list[list[int]] = [[] for _ in range(shardCount)]
         shardFieldSums: list[Counter[str]] = [Counter() for _ in range(shardCount)]
         shardTotalLen: list[int] = [0] * shardCount
-        shardSourceRefs: list[list[tuple[int, int]]] = [[] for _ in range(shardCount)]
         docMap: list[list[tuple[int, int]]] = [
             [(0, 0)] * int(manifests[s]["docCount"]) for s in range(len(segDirs))
         ]
@@ -241,35 +259,44 @@ class SegmentMerger:
             for fname, flen in meta.fieldLengths.items():
                 shardFieldSums[sId][fname] += flen
             shardTotalLen[sId] += meta.totalLength
-            shardSourceRefs[sId].append((segIdx, localDocId))
 
         del allRefs
+        print(
+            f"[merge] Assigned global authority-sorted docIds: {totalDocs:,} docs "
+            f"across {len(segDirs)} segments -> {shardCount} shard(s) "
+            f"({time.perf_counter() - t0:.1f}s)"
+        )
 
-        # 2. Prepare shard directories and write docmeta.bin + docstore.bin per shard.
+        # 2. Bulk-read each segment's docstore.bin ONCE (decompresses each block once)
+        #    and scatter display records into the target shard arrays.
+        tDs = time.perf_counter()
         shardDirs: list[Path] = []
+        shardDisplay: list[list[DisplayDoc | None]] = []
         for sId in range(shardCount):
             sDir = self._outputDir / f"shard_{sId}"
             if cleanOutput and sDir.exists():
                 shutil.rmtree(sDir)
             sDir.mkdir(parents=True, exist_ok=True)
             shardDirs.append(sDir)
-
             writeDocMeta(shardDocs[sId], sDir)
-            # Load display docs cleanly via per-segment docstore cache only when hydrating each shard.
-            displayList: list[DisplayDoc] = [
-                readDocStoreRecord(
-                    segDirs[segIdx],
-                    localDocId,
-                    blockSize=int(
-                        manifests[segIdx].get("docStoreBlockSize", DOCSTORE_BLOCK_SIZE)
-                    ),
-                )
-                for segIdx, localDocId in shardSourceRefs[sId]
-            ]
-            writeDocStore(displayList, sDir)
-            del displayList
+            shardDisplay.append([None] * len(shardDocs[sId]))
+
+        for segIdx, segDir in enumerate(segDirs):
+            segMap = docMap[segIdx]
+            for localDocId, disp in enumerate(iterDocStoreRecords(segDir)):
+                sId, shardDocId = segMap[localDocId]
+                shardDisplay[sId][shardDocId] = disp
+
+        for sId, sDir in enumerate(shardDirs):
+            writeDocStore(shardDisplay[sId], sDir)  # type: ignore[arg-type]
+        del shardDisplay
+        print(
+            f"[merge] Wrote docmeta.bin + docstore.bin for {shardCount} shard(s) "
+            f"in {time.perf_counter() - tDs:.1f}s"
+        )
 
         # 3. K-way merge terms.bin across all segments, streaming postings/positions per shard.
+        tTerms = time.perf_counter()
         globalAvgLen = (totalLengthSum / totalDocs) if totalDocs > 0 else 1.0
         termIters = [iterTermsBin(d) for d in segDirs]
         postFiles = [(d / "postings.bin").open("rb") for d in segDirs]
@@ -290,6 +317,7 @@ class SegmentMerger:
         postOffsets = [0] * shardCount
         posOffsets = [0] * shardCount
         shardTermCounts = [0] * shardCount
+        uniqueTermsMerged = 0
 
         heap: list[tuple[str, int, TermBinEntry]] = []
         for segIdx, it in enumerate(termIters):
@@ -308,11 +336,11 @@ class SegmentMerger:
                     if nxt is not None:
                         heapq.heappush(heap, (nxt.term, segIdx, nxt))
 
-                # Collect postings & positions per shard for this single term.
+                # Collect postings & raw per-doc position slices per shard for this term.
                 byShardPost: list[list[tuple[int, float, int]]] = [
                     [] for _ in range(shardCount)
                 ]
-                byShardPos: list[list[tuple[int, list[int]]]] | None = (
+                byShardPos: list[list[tuple[int, bytes]]] | None = (
                     [[] for _ in range(shardCount)] if includePositions else None
                 )
                 globalDf = 0
@@ -343,11 +371,15 @@ class SegmentMerger:
                     ):
                         posF.seek(entry.posOffset)
                         posObj = unpackPositionList(posF.read(entry.posByteLen))
-                        for localId, pList in posObj.decode():
+                        pDocIds = decodeDeltaVarints(posObj.docIdsData)
+                        pByteLens = _decodeVarintSeq(posObj.lengthsData)
+                        pRaw = posObj.positionsData
+                        off = 0
+                        for localId, blen in zip(pDocIds, pByteLens, strict=True):
                             sId, shardDocId = segMap[localId]
-                            byShardPos[sId].append((shardDocId, pList))
+                            byShardPos[sId].append((shardDocId, pRaw[off : off + blen]))
+                            off += blen
 
-                # Exact global BM25F IDF shared across every shard.
                 globalIdf = math.log(
                     1.0 + (totalDocs - globalDf + 0.5) / (globalDf + 0.5)
                 )
@@ -356,7 +388,8 @@ class SegmentMerger:
                     entries = byShardPost[sId]
                     if not entries:
                         continue
-                    entries.sort(key=lambda e: e[0])
+                    if len(entries) > 1:
+                        entries.sort(key=lambda e: e[0])
                     avgLen = (
                         shardTotalLen[sId] / len(shardDocs[sId])
                         if shardDocs[sId]
@@ -381,8 +414,9 @@ class SegmentMerger:
                         and byShardPos[sId]
                     ):
                         pEntries = byShardPos[sId]
-                        pEntries.sort(key=lambda e: e[0])
-                        posChunk = _packMergedPositionList(pEntries)
+                        if len(pEntries) > 1:
+                            pEntries.sort(key=lambda e: e[0])
+                        posChunk = _packMergedPositionRaw(pEntries)
                         outPoss[sId].write(posChunk)
                         posLen = len(posChunk)
 
@@ -406,6 +440,20 @@ class SegmentMerger:
                     postOffsets[sId] += postLen
                     posOffsets[sId] += posLen
                     shardTermCounts[sId] += 1
+
+                uniqueTermsMerged += 1
+                if (
+                    self._progressInterval > 0
+                    and uniqueTermsMerged % self._progressInterval == 0
+                ):
+                    el = time.perf_counter() - tTerms
+                    postMb = sum(postOffsets) / (1024 * 1024)
+                    posMb = sum(posOffsets) / (1024 * 1024)
+                    print(
+                        f"[merge] {uniqueTermsMerged:,} terms merged in {el:.1f}s "
+                        f"({uniqueTermsMerged / max(el, 1e-6):,.0f} terms/s) | "
+                        f"postings={postMb:.1f}MB positions={posMb:.1f}MB"
+                    )
         finally:
             for f in postFiles:
                 f.close()
@@ -459,6 +507,7 @@ class SegmentMerger:
         return {
             "segmentsMerged": len(segDirs),
             "totalDocs": totalDocs,
+            "uniqueTerms": uniqueTermsMerged,
             "shardCount": shardCount,
             "shards": shardSummaries,
             "elapsedSec": round(time.perf_counter() - t0, 3),

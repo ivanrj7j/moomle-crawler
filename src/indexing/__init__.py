@@ -16,6 +16,7 @@ from .segmentIO import (
     DOCSTORE_BLOCK_SIZE,
     DisplayDoc,
     TermBinEntry,
+    iterDocStoreRecords,
     iterTermsBin,
     readDocMeta,
     readDocStoreRecord,

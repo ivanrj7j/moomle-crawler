@@ -104,6 +104,25 @@ def readDocStoreRecord(
     )
 
 
+def iterDocStoreRecords(segDir: Path) -> Iterator[DisplayDoc]:
+    """Stream all DisplayDoc records sequentially from docstore.bin (decompresses each block once)."""
+    idxSize = _DOCSTORE_IDX_STRUCT.size
+    idxData = (segDir / "docstore.idx").read_bytes()
+    with (segDir / "docstore.bin").open("rb") as df:
+        for pos in range(0, len(idxData), idxSize):
+            offset, blen = _DOCSTORE_IDX_STRUCT.unpack_from(idxData, pos)
+            df.seek(offset)
+            raw = zstd.decompress(df.read(blen))
+            for line in raw.splitlines():
+                obj = json.loads(line)
+                yield DisplayDoc(
+                    url=obj["url"],
+                    title=obj["title"],
+                    snippet=obj["snippet"],
+                    lang=obj.get("lang", ""),
+                )
+
+
 def writeDocMeta(docs: list[DocMeta], outDir: Path) -> None:
     """Write compact DocMeta records into docmeta.bin."""
     with (outDir / "docmeta.bin").open("wb") as f:

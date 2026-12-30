@@ -144,11 +144,12 @@ PAGERANK_RANKS_PATH = "data/pagerank/ranks.parquet"
 
 # --- Indexing ---
 # Concurrent SeaweedFS fetch tasks when streaming raw .pb.zst documents into the indexer.
-INDEX_FETCH_CONCURRENCY = 48
+INDEX_FETCH_CONCURRENCY = 96
 # Bounded in-memory queue depth between reader, tokenizer pool, and segment writer.
-INDEX_BUFFER_SIZE = 512
+INDEX_BUFFER_SIZE = 4096
 # Worker processes for parallel zstd decode + Protobuf parse + tokenization.
-INDEX_PROCESSES = max(1, (os.cpu_count() or 2) // 2)
+# INDEX_PROCESSES = max(1, (os.cpu_count() or 2) // 2)
+INDEX_PROCESSES = 12
 # Documents buffered per immutable LSM segment before flushing to disk.
 INDEX_SEGMENT_DOCS = 5_000
 # Number of horizontal output shards created by SegmentMerger (docId % shardCount).
