@@ -61,13 +61,17 @@ class SegmentWriterWorker(Worker):
         self.docStoreBytesWritten = 0
         self.errors = 0
 
+    @property
+    def includePositions(self) -> bool:
+        return self._builder._includePositions
+
     async def start(self, context: Context | None = None):
         """Prepare output directory and start the single-writer segment task."""
         self._outputDir.mkdir(parents=True, exist_ok=True)
         await super().start(context)
         await self._log(
             f"Segment writer started (outputDir='{self._outputDir}', "
-            f"segmentDocs={self._segmentDocs:,}, positions={self._builder._includePositions})",
+            f"segmentDocs={self._segmentDocs:,}, positions={self.includePositions})",
             source="segment-writer",
         )
 

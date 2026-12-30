@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 import src.config as config
@@ -19,6 +20,7 @@ class RequesterWorker(Worker):
         concurrency: int,
         timeout: float = config.TIMEOUT,
         connectorLimit: int | None = None,
+        maxQueueSize: int = 0,
     ):
         """Initialize the fetcher worker pool with concurrency, request timeout, and connector limit."""
         super().__init__(concurrency)
@@ -26,6 +28,7 @@ class RequesterWorker(Worker):
         self._connectorLimit = (
             connectorLimit if connectorLimit is not None else max(100, concurrency * 2)
         )
+        self.inQueue = asyncio.Queue(maxsize=maxQueueSize)
         self.requester = None
 
     async def start(self, context: Context | None = None):

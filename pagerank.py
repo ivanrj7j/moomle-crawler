@@ -9,6 +9,7 @@ import asyncpg
 
 import src.config as config
 from src.context import Context
+from src.db import COUNT_PROCESSED_RAW_PAGES_SQL
 from src.logger import Logger
 from src.monitors import ResourceMonitor
 from src.pagerank import AuthorityRankScorer
@@ -109,11 +110,7 @@ async def runPageRank(
 
         if not skipBuild:
             async with pool.acquire() as conn:
-                processedCount = int(
-                    await conn.fetchval(
-                        "SELECT COUNT(*) FROM raw_pages WHERE status = 'processed'"
-                    )
-                )
+                processedCount = int(await conn.fetchval(COUNT_PROCESSED_RAW_PAGES_SQL))
             if edgesPath.exists():
                 shutil.rmtree(edgesPath)
             edgesPath.mkdir(parents=True, exist_ok=True)
@@ -149,44 +146,9 @@ async def runPageRank(
 
             try:
                 # Keyset-scan raw_pages while stopping promptly on Ctrl+C.
-                async def _feedWithStop() -> int:
-                    lastHash: bytes | None = None
-                    enqueued = 0
-                    batchSize = 5_000
-                    while not stopEvent.is_set() and (
-                        limit is None or enqueued < limit
-                    ):
-                        take = (
-                            batchSize
-                            if limit is None
-                            else min(batchSize, limit - enqueued)
-                        )
-                        async with pool.acquire() as conn:
-                            rows = await conn.fetch(
-                                """
-                                SELECT url_hash
-                                FROM raw_pages
-                                WHERE status = 'processed'
-                                  AND ($1::bytea IS NULL OR url_hash > $1::bytea)
-                                ORDER BY url_hash
-                                LIMIT $2
-                                """,
-                                lastHash,
-                                take,
-                            )
-                        if not rows:
-                            break
-                        for row in rows:
-                            if stopEvent.is_set():
-                                break
-                            await reader.enqueueKey(
-                                f"docs/{bytes(row['url_hash']).hex()}.pb.zst"
-                            )
-                            enqueued += 1
-                        lastHash = bytes(rows[-1]["url_hash"])
-                    return enqueued
-
-                feedTask = asyncio.create_task(_feedWithStop())
+                feedTask = asyncio.create_task(
+                    reader.feedFromPostgres(pool, limit=limit, stopEvent=stopEvent)
+                )
                 enqueued = await feedTask
                 interrupted = stopEvent.is_set()
 

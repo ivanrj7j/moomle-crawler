@@ -161,7 +161,7 @@ class KafkaURLConsumerWorker(Worker):
                 continue
 
             need = self._frontierHighWater - frontier.fastCount
-            frontCount = frontier.politeFrontier.f
+            frontCount = frontier.politeFrontier.frontQueueCount
             fedAny = False
             for _ in range(need):
                 try:

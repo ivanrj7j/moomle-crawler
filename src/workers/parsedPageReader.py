@@ -8,34 +8,24 @@ from typing import TYPE_CHECKING
 
 import asyncpg
 import obstore as obs
-from compression import zstd
 from obstore.store import S3Store
 
 import src.config as config
 
+from ..db import SCAN_PROCESSED_RAW_PAGES_SQL
 from ..models import ExtractedPage
+from ..storage import decompressExtractedPage, parsedDocKey
 from .objectStorage import buildS3Store
 from .worker import Worker
 
 if TYPE_CHECKING:
     from ..context import Context
 
-_FETCH_PROCESSED_SQL = """
-    SELECT url_hash
-    FROM raw_pages
-    WHERE status = 'processed'
-      AND ($1::bytea IS NULL OR url_hash > $1::bytea)
-    ORDER BY url_hash
-    LIMIT $2
-"""
-
 
 def _decodeExtractedPage(compressed: bytes) -> tuple[ExtractedPage, float]:
     """Decompress zstd bytes and parse into a Protobuf ExtractedPage."""
     cpuStart = time.thread_time()
-    raw = zstd.decompress(compressed)
-    page = ExtractedPage()
-    page.ParseFromString(raw)
+    page = decompressExtractedPage(compressed)
     cpuDelta = time.thread_time() - cpuStart
     return page, cpuDelta
 
@@ -129,21 +119,37 @@ class ParsedPageReaderWorker(Worker):
         pool: asyncpg.Pool,
         limit: int | None = None,
         batchSize: int = 5_000,
+        stopEvent: asyncio.Event | None = None,
+        pollOnFull: bool = False,
     ) -> int:
         """Keyset-scan processed raw_pages rows and enqueue their moomle-parsed object keys."""
         lastHash: bytes | None = None
         enqueued = 0
-        while limit is None or enqueued < limit:
+        while (stopEvent is None or not stopEvent.is_set()) and (
+            limit is None or enqueued < limit
+        ):
             take = batchSize if limit is None else min(batchSize, limit - enqueued)
             async with pool.acquire() as conn:
-                rows = await conn.fetch(_FETCH_PROCESSED_SQL, lastHash, take)
+                rows = await conn.fetch(SCAN_PROCESSED_RAW_PAGES_SQL, lastHash, take)
             if not rows:
                 break
             for row in rows:
-                rawHash = bytes(row["url_hash"])
-                await self.inQueue.put(f"docs/{rawHash.hex()}.pb.zst")
-                self.fetched += 1
-                enqueued += 1
+                if stopEvent is not None and stopEvent.is_set():
+                    break
+                key = parsedDocKey(bytes(row["url_hash"]).hex())
+                if pollOnFull and stopEvent is not None:
+                    while not stopEvent.is_set():
+                        try:
+                            self.inQueue.put_nowait(key)
+                            self.fetched += 1
+                            enqueued += 1
+                            break
+                        except asyncio.QueueFull:
+                            await asyncio.sleep(0.05)
+                else:
+                    await self.inQueue.put(key)
+                    self.fetched += 1
+                    enqueued += 1
             lastHash = bytes(rows[-1]["url_hash"])
         return enqueued
 

@@ -10,6 +10,8 @@ from obstore.store import S3Store
 
 import src.config as config
 
+from ..db import RAW_PAGE_STATUS_COUNTS_SQL
+from ..storage import rawPageKey
 from ..urlUtils import hashKey16
 from .worker import Worker
 
@@ -165,9 +167,7 @@ class ObjectStorageWorker(Worker):
         if self._pool is None:
             return {}
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT status, count(*) AS cnt FROM raw_pages GROUP BY status"
-            )
+            rows = await conn.fetch(RAW_PAGE_STATUS_COUNTS_SQL)
         return {row["status"]: int(row["cnt"]) for row in rows}
 
     async def _process(self, workerID: int):
@@ -183,7 +183,7 @@ class ObjectStorageWorker(Worker):
                     frontier.canonicalKey(url) if frontier is not None else url.strip()
                 )
                 urlHash = _hashKey(key)
-                blobKey = f"pages/{urlHash.hex()}.zst"
+                blobKey = rawPageKey(urlHash.hex())
 
                 await obs.put_async(self._store, blobKey, compressed)
                 self.bytesUploaded += len(compressed)
@@ -226,9 +226,9 @@ class ObjectStorageWorker(Worker):
             return
 
         elapsedMs = (time.perf_counter() - t0) * 1000.0
-        self.metaSaved += count
+        self.metaSaved += len(deduped)
         await self._log(
-            f"Stored {count:,} raw_pages pointers in PostgreSQL in {elapsedMs:.0f}ms "
+            f"Stored {len(deduped):,} raw_pages pointers in PostgreSQL in {elapsedMs:.0f}ms "
             f"(reason={reason}, total={self.metaSaved:,})",
             source="s3",
         )

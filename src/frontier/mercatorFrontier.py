@@ -62,6 +62,26 @@ class MercatorFrontier:
 
         self.fPriority = fPriority
 
+    @property
+    def frontQueueCount(self) -> int:
+        return self.f
+
+    @property
+    def backQueueCap(self) -> int:
+        return self.b
+
+    @property
+    def frontTotal(self) -> int:
+        return sum(len(q) for q in self.front)
+
+    @property
+    def backTotal(self) -> int:
+        return sum(len(q) for q in self.back)
+
+    @property
+    def hostMapCount(self) -> int:
+        return len(self.hostMap)
+
     def hostCount(self, host: str) -> int:
         """Return the number of URLs currently queued in MercatorFrontier for host."""
         return self._hostQueueCounts.get(host, 0)

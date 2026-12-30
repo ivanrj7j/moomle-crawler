@@ -8,12 +8,9 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from compression import zstd
-
 import src.config as config
 
 from ..indexing import Tokenizer
-from ..models import ExtractedPage
 from ..pagerank import AuthorityRules, authorityKey, loadAuthorityRules
 from .worker import Worker
 
@@ -72,9 +69,9 @@ def _decodeFilterTokenize(
 ) -> tuple[str, TokenizedDocument | None]:
     """Decompress, decode Protobuf, filter noise, attach authorityScore, and tokenize."""
     assert _WORKER_TOKENIZER is not None and _WORKER_RULES is not None
-    raw = zstd.decompress(compressed)
-    page = ExtractedPage()
-    page.ParseFromString(raw)
+    from ..storage import decompressExtractedPage
+
+    page = decompressExtractedPage(compressed)
 
     meta = page.metadata
     if meta.noindex:

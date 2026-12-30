@@ -318,15 +318,13 @@ async def runCrawl(
 
     logger = Logger()
     parserWorker = ParserWorker(parserConcurrency)
-    requestWorker = RequesterWorker(requesterConcurrency)
+    requestWorker = RequesterWorker(requesterConcurrency, maxQueueSize=maxQueuedUrls)
     postgresURLWorker = PostgresURLWorker()
     postgresStatusWorker = PostgresStatusWorker()
     objectStorageWorker = ObjectStorageWorker()
     rawPageRefillerWorker = KafkaWorker(mode="raw_pages")
     kafkaURLWorker = KafkaWorker(mode="urls")
     kafkaConsumerWorker = KafkaURLConsumerWorker()
-    # Bounded queue gives instant event-driven backpressure with no polling sleep.
-    requestWorker.inQueue = asyncio.Queue(maxsize=maxQueuedUrls)
     context = Context(
         logger=logger,
         requestWorker=requestWorker,

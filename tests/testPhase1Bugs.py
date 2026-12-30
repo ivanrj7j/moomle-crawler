@@ -8,9 +8,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import extract
 import index as indexScript
 import pagerank as pagerankScript
+from src.extractor import workerProcess
 from src.frontier.urlFrontier import URLFrontier
 from src.indexing.shardSearcher import ShardSearcher
 from src.indexing.termIndex import TermIndex
@@ -116,14 +116,14 @@ class TestUrlAndHostParsing(unittest.TestCase):
 class TestExtractSigint(unittest.TestCase):
     def test_initExtractWorker_ignoresSigint(self):
         prev = signal.getsignal(signal.SIGINT)
-        prevExtractor = extract._PROCESS_EXTRACTOR
+        prevExtractor = workerProcess._PROCESS_EXTRACTOR
         try:
             signal.signal(signal.SIGINT, signal.default_int_handler)
-            extract._initExtractWorker()
+            workerProcess.initExtractWorker()
             self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
         finally:
             signal.signal(signal.SIGINT, prev)
-            extract._PROCESS_EXTRACTOR = prevExtractor
+            workerProcess._PROCESS_EXTRACTOR = prevExtractor
 
 
 class TestAsyncLifecycleBugs(unittest.IsolatedAsyncioTestCase):

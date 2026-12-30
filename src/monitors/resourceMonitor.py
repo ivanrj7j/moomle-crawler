@@ -362,8 +362,8 @@ class ResourceMonitor:
         if self._context is None or self._context.frontier is None:
             return None
         frontier = self._context.frontier
-        politeFront = sum(len(q) for q in frontier.politeFrontier.front)
-        politeBack = sum(len(q) for q in frontier.politeFrontier.back)
+        politeFront = frontier.politeFrontier.frontTotal
+        politeBack = frontier.politeFrontier.backTotal
         return {
             "fastUrls": frontier.fastCount,
             "fastHosts": frontier.fastHostCount,
@@ -371,8 +371,8 @@ class ResourceMonitor:
             "politeFront": politeFront,
             "politeBack": politeBack,
             "politeTotal": politeFront + politeBack,
-            "politeHosts": len(frontier.politeFrontier.hostMap),
-            "politeCap": frontier.politeFrontier.b,
+            "politeHosts": frontier.politeFrontier.hostMapCount,
+            "politeCap": frontier.politeFrontier.backQueueCap,
             "rateLimitedHosts": len(self._context.rateLimitedHosts),
             "deadHosts": len(self._context.deadHosts),
             "seenUrls": len(frontier.seen),

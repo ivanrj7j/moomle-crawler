@@ -9,6 +9,7 @@ import asyncpg
 
 import src.config as config
 from src.context import Context
+from src.db import COUNT_PROCESSED_RAW_PAGES_SQL
 from src.indexing import SegmentMerger
 from src.logger import Logger
 from src.monitors import ResourceMonitor
@@ -140,11 +141,7 @@ async def runIndexing(
             segPath.mkdir(parents=True, exist_ok=True)
 
             async with pool.acquire() as conn:
-                processedCount = int(
-                    await conn.fetchval(
-                        "SELECT COUNT(*) FROM raw_pages WHERE status = 'processed'"
-                    )
-                )
+                processedCount = int(await conn.fetchval(COUNT_PROCESSED_RAW_PAGES_SQL))
                 rankRows = await conn.fetch(
                     "SELECT authority_key, rank_score FROM authority_ranks"
                 )
@@ -204,52 +201,14 @@ async def runIndexing(
             feedTask: asyncio.Task | None = None
 
             try:
-
-                async def _feedWithStop() -> int:
-                    lastHash: bytes | None = None
-                    enqueued = 0
-                    batchSize = 5_000
-                    while not stopEvent.is_set() and (
-                        limit is None or enqueued < limit
-                    ):
-                        take = (
-                            batchSize
-                            if limit is None
-                            else min(batchSize, limit - enqueued)
-                        )
-                        async with pool.acquire() as conn:
-                            rows = await conn.fetch(
-                                """
-                                SELECT url_hash
-                                FROM raw_pages
-                                WHERE status = 'processed'
-                                  AND ($1::bytea IS NULL OR url_hash > $1::bytea)
-                                ORDER BY url_hash
-                                LIMIT $2
-                                """,
-                                lastHash,
-                                take,
-                            )
-                        if not rows:
-                            break
-                        for row in rows:
-                            if stopEvent.is_set():
-                                break
-                            # Poll briefly so Ctrl+C unblocks immediately even when inQueue is full.
-                            key = f"docs/{bytes(row['url_hash']).hex()}.pb.zst"
-                            while not stopEvent.is_set():
-                                try:
-                                    reader.inQueue.put_nowait(key)
-                                    enqueued += 1
-                                    break
-                                except asyncio.QueueFull:
-                                    await asyncio.sleep(0.05)
-                            if stopEvent.is_set():
-                                break
-                        lastHash = bytes(rows[-1]["url_hash"])
-                    return enqueued
-
-                feedTask = asyncio.create_task(_feedWithStop())
+                feedTask = asyncio.create_task(
+                    reader.feedFromPostgres(
+                        pool,
+                        limit=limit,
+                        stopEvent=stopEvent,
+                        pollOnFull=True,
+                    )
+                )
                 stopWaitTask = asyncio.create_task(stopEvent.wait())
                 done, _ = await asyncio.wait(
                     {feedTask, stopWaitTask},

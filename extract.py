@@ -6,11 +6,25 @@ import time
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 
 import asyncpg
-from compression import zstd
 
 import src.config as config
 from src.context import Context
 from src.extractor import PageContentExtractor
+from src.extractor.workerProcess import (
+    BINARY_SNIFF_BYTES as binarySniffBytes,
+)
+from src.extractor.workerProcess import (
+    REQUEUE_STALE_SQL as _REQUEUE_STALE_SQL,
+)
+from src.extractor.workerProcess import (
+    extractPage as _extractPage,
+)
+from src.extractor.workerProcess import (
+    extractPageBytes as _extractPageBytes,
+)
+from src.extractor.workerProcess import (
+    initExtractWorker as _initExtractWorker,
+)
 from src.logger import Logger
 from src.monitors import (
     ExtractionMonitor,
@@ -34,74 +48,10 @@ tuiReportInterval = 0.7
 storagePollInterval = 6.0
 staleQueuedSec = 3600.0
 slowExtractWarnMs = 10_000.0
-binarySniffBytes = 4096
 defaultExtractProcesses = max(1, (os.cpu_count() or 2) // 2)
 defaultExtractConcurrency = max(4, defaultExtractProcesses * 2)
 
-_REQUEUE_STALE_SQL = """
-    UPDATE raw_pages
-    SET status = 'stored', queued_at = NULL
-    WHERE status = 'queued'
-      AND queued_at < now() - make_interval(secs => $1::double precision)
-"""
-
-
-_PROCESS_EXTRACTOR: PageContentExtractor | None = None
-
-
-def _initExtractWorker() -> None:
-    """Initialize one reusable PageContentExtractor per worker process."""
-    global _PROCESS_EXTRACTOR
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    _PROCESS_EXTRACTOR = PageContentExtractor()
-
-
-def _extractPage(
-    extractor: PageContentExtractor,
-    html: str,
-    url: str,
-    urlHash: bytes,
-):
-    """Run synchronous Lexbor extraction inside the thread executor and return (page, elapsedMs)."""
-    t0 = time.perf_counter()
-    page = extractor.extract(html, url, urlHash=urlHash)
-    return page, (time.perf_counter() - t0) * 1000.0
-
-
-def _extractPageBytes(
-    compressedHtml: bytes,
-    url: str,
-    urlHash: bytes,
-    compressionLevel: int,
-) -> tuple[bytes, int, int, float, tuple[bool, bool, int, float, bool, int, int, int]]:
-    """Decompress, extract, serialize, and zstd-compress inside a worker process."""
-    assert _PROCESS_EXTRACTOR is not None
-    t0 = time.perf_counter()
-    rawHtml = zstd.decompress(compressedHtml)
-    if b"\x00" in rawHtml[:binarySniffBytes]:
-        raise ValueError("Binary payload detected (NUL byte in header)")
-    html = rawHtml.decode("utf-8", errors="ignore")
-    page = _PROCESS_EXTRACTOR.extract(html, url, urlHash=urlHash)
-    protoRaw = page.SerializeToString()
-    protoCompressed = zstd.compress(protoRaw, level=compressionLevel)
-    links = page.outboundLinks
-    summary = (
-        page.metadata.noindex,
-        page.metadata.nofollow,
-        page.wordCount,
-        page.textToHtmlRatio,
-        bool(page.jsonLd),
-        len(links),
-        sum(1 for link in links if link.isInternal),
-        sum(1 for link in links if link.nofollow),
-    )
-    return (
-        protoCompressed,
-        len(protoRaw),
-        len(rawHtml),
-        (time.perf_counter() - t0) * 1000.0,
-        summary,
-    )
+# Extraction worker functions and stale-requeue SQL live in src.extractor.workerProcess.
 
 
 def _fmtMb(numBytes: int) -> str:
@@ -380,7 +330,7 @@ async def runExtraction(
     pool = await asyncpg.create_pool(dsn=config.DATABASE_URL, min_size=1, max_size=4)
 
     useProcesses = processes > 0
-    refiller = KafkaWorker(mode="raw_pages")
+    refiller = KafkaWorker(mode="raw_pages", pool=pool)
     decompressor = RawPageDecompressorWorker(
         concurrency=decompressConcurrency,
         rawOnly=useProcesses,
@@ -398,7 +348,7 @@ async def runExtraction(
         mode="url_extracted",
         pool=pool,
     )
-    extractor = PageContentExtractor()
+    extractor = None if useProcesses else PageContentExtractor()
     executor: Executor
     if useProcesses:
         executor = ProcessPoolExecutor(
@@ -462,10 +412,6 @@ async def runExtraction(
             f"uploadConc={uploadConcurrency}, deleteConc={0 if keepRaw else deleteConcurrency}, keepRaw={keepRaw})",
             source="extract",
         )
-
-        # Share the pool across the refiller so all Postgres queries use one small pool.
-        refiller._pool = pool
-        refiller._ownsPool = False
 
         await resourceMonitor.start()
         await refiller.start(context)

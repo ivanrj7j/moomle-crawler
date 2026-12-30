@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from ..context import Context
 
 
+from ..storage import decompressExtractedPage, parsedDocKey
+
+
 def _encodeAndCompress(page: ExtractedPage, level: int) -> tuple[bytes, int, float]:
     """Serialize ExtractedPage to Protobuf and zstd-compress it, returning (blob, rawLen, cpuSec)."""
     cpuStart = time.thread_time()
@@ -30,10 +33,7 @@ def _encodeAndCompress(page: ExtractedPage, level: int) -> tuple[bytes, int, flo
 
 def _decompressAndDecode(compressed: bytes) -> ExtractedPage:
     """Decompress zstd bytes and decode them back into a Protobuf ExtractedPage."""
-    raw = zstd.decompress(compressed)
-    page = ExtractedPage()
-    page.ParseFromString(raw)
-    return page
+    return decompressExtractedPage(compressed)
 
 
 class ExtractedStorageWorker(Worker):
@@ -166,7 +166,7 @@ class ExtractedStorageWorker(Worker):
                         item,
                         self._compressionLevel,
                     )
-                blobKey = f"docs/{urlHashHex}.pb.zst"
+                blobKey = parsedDocKey(urlHashHex)
                 await obs.put_async(self._store, blobKey, compressed)
                 self.bytesRaw += rawLen
                 self.bytesUploaded += len(compressed)

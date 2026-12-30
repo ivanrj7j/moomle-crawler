@@ -12,6 +12,7 @@ from aiokafka.admin import AIOKafkaAdminClient
 
 import src.config as config
 
+from ..db import attachOrCreatePool
 from .worker import Worker
 
 if TYPE_CHECKING:
@@ -122,6 +123,7 @@ class KafkaWorker(Worker):
         dsn: str = config.DATABASE_URL,
         compressionType: str | None = None,
         claimWindowMultiplier: int = config.KAFKA_CLAIM_WINDOW_MULTIPLIER,
+        pool: asyncpg.Pool | None = None,
     ):
         """Initialize the refiller for mode ('urls' or 'raw_pages') with optional overrides."""
         defaults = _modeDefaults(mode)
@@ -159,7 +161,7 @@ class KafkaWorker(Worker):
         self._producer: AIOKafkaProducer | None = None
         self._admin: AIOKafkaAdminClient | None = None
         self._metaConsumer: AIOKafkaConsumer | None = None
-        self._pool: asyncpg.Pool | None = None
+        self._pool: asyncpg.Pool | None = pool
         self._ownsPool = False
         self._wakeup = asyncio.Event()
         self.lastActive = 0
@@ -171,18 +173,18 @@ class KafkaWorker(Worker):
     async def start(self, context: Context | None = None):
         """Connect Kafka producer/metadata clients and attach (or open) the shared Postgres pool."""
         self._context = context
-        if (
-            context is not None
-            and context.postgresURLWorker is not None
-            and context.postgresURLWorker.pool is not None
-        ):
-            self._pool = context.postgresURLWorker.pool
+        sharedPool = (
+            context.postgresURLWorker.pool
+            if context is not None and context.postgresURLWorker is not None
+            else None
+        )
+        if sharedPool is not None:
+            self._pool = sharedPool
             self._ownsPool = False
         elif self._pool is None:
-            self._pool = await asyncpg.create_pool(
-                dsn=self._dsn, min_size=1, max_size=2
+            self._pool, self._ownsPool = await attachOrCreatePool(
+                None, self._dsn, minSize=1, maxSize=2
             )
-            self._ownsPool = True
 
         try:
             if self._producer is None:

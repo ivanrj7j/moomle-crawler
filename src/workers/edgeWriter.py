@@ -45,8 +45,8 @@ class EdgeWriterWorker(Worker):
         """Start the single-task edge aggregator worker."""
         await super().start(context)
         await self._log(
-            f"Edge writer started (outputDir='{self._builder._outputDir}', "
-            f"flushThreshold={self._builder._flushEdgeThreshold:,})",
+            f"Edge writer started (outputDir='{self._builder.outputDir}', "
+            f"flushThreshold={self._builder.flushEdgeThreshold:,})",
             source="edge-writer",
         )
 

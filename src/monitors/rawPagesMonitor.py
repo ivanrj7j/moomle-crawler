@@ -4,11 +4,9 @@ import asyncpg
 
 import src.config as config
 
-_STATUS_SQL = """
-    SELECT status, count(*) AS cnt
-    FROM raw_pages
-    GROUP BY status
-"""
+from ..db import RAW_PAGE_STATUS_COUNTS_SQL
+
+_STATUS_SQL = RAW_PAGE_STATUS_COUNTS_SQL
 
 _QUEUED_AGE_SQL = """
     SELECT

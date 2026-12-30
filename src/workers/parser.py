@@ -72,7 +72,9 @@ class ParserWorker(Worker):
                         for discoveredUrl, _ in extracted:
                             await self._context.postgresURLWorker.postURL(discoveredUrl)
                     elif self._context.frontier is not None:
-                        frontCount = self._context.frontier.politeFrontier.f
+                        frontCount = (
+                            self._context.frontier.politeFrontier.frontQueueCount
+                        )
                         for discoveredUrl, _ in extracted:
                             self._context.frontier.push(
                                 discoveredUrl, random.randrange(frontCount)
