@@ -159,6 +159,16 @@ INDEX_SEGMENTS_DIR = "data/index/segments"
 # Local directory holding final merged serving shards (shard_0..shard_N).
 INDEX_SHARDS_DIR = "data/index"
 
+# --- Search & Ranking ---
+# Candidate pool depth retrieved per query from the shards via Block-Max WAND.
+SEARCH_TOP_K = 150
+# Default number of final hydrated results returned for page 1.
+SEARCH_RESULTS_LIMIT = 10
+# PageRank log-authority weight applied during hybrid BM25F scoring (final = bm25f + alpha * prLog).
+SEARCH_PR_ALPHA = 0.12
+# Maximum number of results allowed from a single site on page 1 (target domain gets +1 on domain queries).
+SEARCH_HOST_CAP = 2
+
 # --- Logging ---
 # Directory where buffered log files are written.
 LOG_DIR = "logs"

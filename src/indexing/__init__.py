@@ -12,6 +12,7 @@ from .indexBuilder import (
     encodeDeltaVarints,
     encodeVarint,
 )
+from .reranker import Reranker, SearchResult
 from .segmentIO import (
     DOCSTORE_BLOCK_SIZE,
     DisplayDoc,
@@ -26,4 +27,6 @@ from .segmentIO import (
     writeSegmentFiles,
 )
 from .segmentMerger import SegmentMerger
+from .shardSearcher import SearchCandidate, ShardSearcher, formatFieldMask
 from .tokenizer import Tokenizer
+from .urlRules import canonicalUrl, isDomainQuery, siteKey

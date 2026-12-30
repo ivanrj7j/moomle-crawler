@@ -77,3 +77,98 @@ Single-pass `terms.bin` scan for all 9 queries (14 unique tokens): **`15.20s`**.
 | 4 | **Low-value utility & alias duplicates** (`github.com/login`, `youtube.com/redirect`, Wikipedia `Talk:`/`Template:`/`Category:`/`Portal:`, `youtu.be` vs `youtube.com/watch?v=`) | Filter login/redirect/talk/template URLs in `DocumentTokenizerWorker` and canonicalize `youtu.be` video IDs to `youtube.com/watch?v=` before `contentHash` / URL dedup. |
 | 5 | **Phrase / proximity scoring** | Use the already-built `positions.bin` to boost exact adjacent matches (`pos(t2) == pos(t1) + 1`) on multi-word queries (`"ariana grande"`, `"albert einstein"`, `"climate change"`). |
 | 6 | **Cross-run incremental indexing** | Add `indexed_at TIMESTAMPTZ` on `raw_pages` (keeping `status = 'processed'` intact for PageRank and vectors) and optional `--resume` checkpoints. |
+
+---
+
+# Part 2 — Full 623,452-Doc Sharded Index, 40-Query Performance & Ranking Ablation
+
+**Pipeline:** `125` flushed segments (`5.05 GB`) → `SegmentMerger` → **`4` authority-sorted horizontal shards (`3.39 GB`, `5.71 KB/doc`, `-33%`)**
+**Test Suite:** **40 queries** across 8 categories (previous 9, health/symptoms incl. `"i have cough"`, everyday how-to/lifestyle, finance, tech, science, people, navigational with `theguardian.com` replacing blocked `reddit.com`, and 10 companies) — fetching top **150** and inspecting top **10** per query.
+
+---
+
+## 6. Final 4-Shard Footprint & Integrity
+
+| Shard | Docs | Terms | `terms.bin` | `postings.bin` | `positions.bin` | `docmeta.bin` | `docstore` | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `shard_0` | `155,863` | `2,561,038` | `139.7 MB` | `298.8 MB` | `401.4 MB` | `6.8 MB` | `18.9 MB` | **`865.6 MB`** |
+| `shard_1` | `155,863` | `2,628,958` | `143.5 MB` | `300.4 MB` | `401.6 MB` | `6.8 MB` | `18.9 MB` | **`871.1 MB`** |
+| `shard_2` | `155,863` | `2,596,755` | `141.9 MB` | `299.8 MB` | `400.3 MB` | `6.8 MB` | `18.9 MB` | **`867.7 MB`** |
+| `shard_3` | `155,863` | `2,603,577` | `142.5 MB` | `299.7 MB` | `402.0 MB` | `6.8 MB` | `18.9 MB` | **`869.9 MB`** |
+| **Total** | **`623,452`** | — | **`567.6 MB`** | **`1,198.7 MB`** | **`1,605.3 MB`** | **`27.2 MB`** | **`75.6 MB`** | **`3.39 GB`** |
+
+- Exact doc match (`623,452`), strict descending `authorityScore` (`0.008962 → 0.000000`), sorted `terms.bin`, valid posting/position round-trips, O(1) `docstore.bin` hydration verified across all 4 shards.
+- Balanced average document lengths per shard: `[1225.4, 1221.5, 1218.5, 1226.8]`.
+- Single-pass `terms.bin` scan (raw bytes + `unpack_from`) across all 4 shards (`~10.4M` term entries): **`1.73–2.79s`**.
+
+---
+
+## 7. Query Performance Progression (Pure Python, `40/40` Exact Top-150 Parity)
+
+| Stage | Min | p50 | Mean | p90 | p95 | Max | Wall Time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1. Double Full Sort** (`bm25Rank` + `final`) | `9.3 ms` | `336.3 ms` | `922.0 ms` | `2,322.3 ms` | `2,626.7 ms` | `2,747.8 ms` | `46.77s` |
+| **2. Min-Heap (`K=150`)** (plain tuples, cached `minFinal`) | `7.9 ms` | `94.0 ms` | `232.5 ms` | `614.2 ms` | `779.8 ms` | `818.8 ms` | `13.98s` |
+| **3. Exact Block-Max WAND** (+ monotonic PR bound) | **`6.2 ms`** | **`25.5 ms`** | **`77.5 ms`** | **`266.3 ms`** | **`286.4 ms`** | **`404.4 ms`** | **`6.88s`** |
+| **Speedup (BMW vs. Baseline)** | `1.51×` | **`13.20×`** | **`11.89×`** | **`8.72×`** | **`9.17×`** | **`6.79×`** | **`6.80×`** |
+
+### Stage Bottleneck Breakdown (Mean per Query)
+- **Baseline:** `read = 6.7 ms` | `score = 394.4 ms` | `sort = 514.7 ms` (`55.8%`) | `hydrate10 = 6.2 ms`
+- **Min-Heap:** `read = 5.9 ms` | `score = 202.8 ms` (`87.2%`, `1.94×` faster from removing 500k-dict GC) | `heap = 18.6 ms` (**`27.7×` faster**) | `hydrate10 = 5.2 ms`
+- **Exact BMW:** `read = 3.9 ms` | `bmw = 68.6 ms` | `hydrate10 = 5.1 ms`
+  - **Blocks decoded:** `57,158 / 99,279` (**`42.4%` skipped**)
+  - **Postings decoded:** `7,301,947 / 12,681,748` (**`42.4%` skipped**)
+  - **Postings actually scored:** **`604,016 / 12,681,748` (`4.8%` — `95.2%` pruned)**
+
+### Standout Exact-BMW Query Speedups
+| Query | Matches | Blocks Skipped | Scored % | Baseline E2E | BMW E2E | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `youtube.com` | `397,922` | `89.7%` | `1.6%` | `2,622.7 ms` | **`26.3 ms`** | **`99.7×`** |
+| `github.com` | `393,756` | `94.5%` | `1.1%` | `1,535.0 ms` | **`16.5 ms`** | **`93.0×`** |
+| `theguardian.com` | `390,690` | `92.5%` | `3.5%` | `1,515.5 ms` | **`27.8 ms`** | **`54.5×`** |
+| `google` | `65,692` | `96.1%` | `3.9%` | `287.4 ms` | **`7.6 ms`** | **`37.8×`** |
+| `amazon` | `78,887` | `97.4%` | `2.6%` | `235.7 ms` | **`6.6 ms`** | **`35.7×`** |
+| `apple` | `76,276` | `93.8%` | `6.2%` | `227.8 ms` | **`7.7 ms`** | **`29.6×`** |
+| `best linux distro for beginners` | `488,494` | `65.9%` | `1.9%` | `2,006.9 ms` | **`79.9 ms`** | **`25.1×`** |
+| `symptoms of vitamin d deficiency` | `534,567` | `56.6%` | `2.3%` | `2,141.7 ms` | **`97.6 ms`** | **`21.9×`** |
+| `climate change` | `146,310` | `53.4%` | `8.7%` | `1,064.9 ms` | **`50.8 ms`** | **`21.0×`** |
+| `what is inflation` | `452,023` | `44.4%` | `2.8%` | `1,880.2 ms` | **`105.8 ms`** | **`17.8×`** |
+| `i have cough` | `314,985` | `49.8%` | `3.8%` | `1,369.1 ms` | **`78.1 ms`** | **`17.5×`** |
+
+### Two Tie-Handling Bugs Fixed in BMW Prototype
+1. In Step 2 shallow-skip, `active[pivotIdx + 1].curDoc` could tie `pivotDoc`, clamping `nextDoc` to `pivotDoc` and stalling the loop. **Fix:** extend `pivotEnd` across all cursors tied at `pivotDoc` so both `bmUpper` is sound and `nextDoc > pivotDoc` strictly.
+2. In Step 2 advance fallback, picking the highest-`termMax` cursor in `range(pivotIdx)` could select a cursor already tied at `pivotDoc` (no-op). **Fix:** filter strictly to `active[i].curDoc < pivotDoc`.
+
+*(Remaining tail of `264–404 ms` is solely 4–5 stopword-heavy multi-term queries: `how does the internet work` `404 ms`, `best time to visit japan` `307 ms`, `why is the sky blue` `285 ms`, `how to tie a tie` `285 ms`, `how to save money` `264 ms`.)*
+
+---
+
+## 8. 40-Query Ranking Ablation & Polish Tweaks
+
+Tested on the exact top-150 candidates from the BMW run (`4.63s` total, including **`2,945 ms` / `111.5 MB`** to read real body positions from `positions.bin` for all `64` unique multi-word query tokens across top-150 candidates).
+
+| Config | Hosts@10 | FB `#1` | Bsky `#1` | YT / 400 | Dupes Removed | Exact Phrase @10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Base** (`alpha=0.35`, no dedup/cap/nav/phrase) | `5.33` | `6` | `2` | `50` | `0` | `0` |
+| **A** (`alpha=0.12` + canonical dedup + `hostCap=2`) | `7.58` | `1` | `1` | `16` | `119` | `0` |
+| **B** (`A` + nav/brand boost + wiki/utility penalties) | `7.50` | **`0`** | **`0`** | `16` | `240` | `0` |
+| **C** (`B` + title & `positions.bin` phrase/proximity) | **`7.60`** | **`0`** | **`0`** | **`14`** | **`240`** | **`106`** |
+
+**`alpha` sweep on Config C:** `0.08 → hosts@10=7.60, YT=11` | **`0.12 → hosts@10=7.60, YT=14`** | `0.15 → hosts@10=7.58, YT=18` | `0.20 → hosts@10=7.55, YT=22` (all keep `FB #1 = 0`, `Bsky #1 = 0`, `Exact Phrase @10 = 106`).
+
+### Polish Tweaks Applied to Config C
+- Added `tab` to `STRIP_PARAMS` (collapses `youtube.com/?tab=p1` with `youtube.com/`).
+- Added `/wiki/help:` to `WIKI_BAD_NS` (`-1.8`).
+- Added `UTILITY_BAD_PATHS` (`/privacy`, `/privacy-policy`, `/privacystatement`, `/cookies`, `/cookie-policy`, `/cookies-policy`, `/legal/`, `/terms`, `/login`, `/signin`, `/signup`, `/sitemap`, `/permissions/`, `/share`, `/redirect`) at **`-1.2`**.
+- **Skipped brand/domain `nav` boost whenever `isUtility` is true** — prevented boosted legal pages from beating real content (`spotify.com/us/legal/privacy-policy` dropped `#1 → #7`, lifting `newsroom.spotify.com` to `#1`).
+
+### Key Before → After Quality Wins (`Base` → `Config C`)
+- **Navigational / brand hijacks eliminated:** `python` (`github.com/topics/data-science` → **`python.org` `#1–#2`**, Wikipedia `#3`), `apple` (`10/10` YT → **`apple.com` `#1–#2`**, `support.apple.com`, `tv.apple.com`), `microsoft` (`6/10` FB → **`microsoft.com` `#1–#2`**, `learn.microsoft.com`), `amazon` (FB → **`amazon.com` `#1–#2`**, AWS `#3–#4`), `netflix` (`10/10` YT → **`netflix.com` `#1–#2`**, `8` hosts), `openai` (FB → **`openai.com` `#1–#2`**), `spotify` (privacy policy → **`newsroom.spotify.com` `#1`**), `youtube.com`/`github.com` (FB → **official domain `#1–#3`**), `wikipedia.org`/`theguardian.com` (`bsky.app` → **official domain `#1–#2`/`#1–#5`**).
+- **Entity disambiguation & diversity:** `apple`, `amazon`, and `tesla` cleanly resolved to the companies; `taylor swift` went from `1` host → **`10/10` unique hosts**; `climate change` lifted `en.wikipedia.org`, `eea.europa.eu`, `science.nasa.gov`, `climate.nasa.gov`, and `un.org` (`7` hosts); `sony` collapsed 3 identical Amazon affiliate `?tag=` URLs to 1; `best time to visit japan` put `The best time to visit Japan` (`TP,TC,BP,SP`) at `#1` (`2 → 7` hosts).
+- **Phrase / proximity (`positions.bin`):** `easy pasta recipe` (**`#1–#4` all exact phrase**), `how to save money` (**`#1–#4` all exact phrase**), `what is inflation` (**`#1` Definition of Inflation**), `black holes explained` (**`#1` Black holes explained for beginners**), `why is the sky blue` (**Britannica, Stanford Solar Center, NASA+, NOAA**, `10/10` hosts), `how to tie a tie` (**`#1` Wikibooks**, pushing `"Family Ties"` & `"strained ties"` to `#9–#10`).
+
+### Observations for Planning Next
+1. **Dictionary lookup & positions indexing:** `terms.bin` is currently linear-scanned (`~1.7–2.8s`), and `positions.bin` is flat per term (`~106 ms`/multi-word query amortized). An in-memory `terms.fst` (or prefix index) + block-indexed `positions.bin` will bring full end-to-end query latency (including phrase reranking) well under `<30–50 ms` even in Python, and single-digit `ms` in Rust.
+2. **High-DF stopword tail & bare TLDs:** `4–5` stopword-heavy queries remain at `264–404 ms` in Python; `min-should-match` / stopword pruning / skipping bare TLDs (`com`, `org`) on domain queries will collapse that tail.
+3. **Minor crawl artifact:** 2 `reddit.com` links still appeared deep in results (`how to learn guitar #9`, `how does the internet work #10`), likely queued before the block rule.
+4. **Canonicalization opportunities:** collapsing `m.`/`www.`/`youtu.be`, stripping `tab`/`tag`/`utm_*`/`useparsoid`, and filtering non-article/utility paths directly at **index time** (in `DocumentTokenizerWorker`) shrinks the index and eliminates duplicate work at query time.
