@@ -115,6 +115,20 @@ def _decodeFilterTokenize(
     )
 
 
+def _decodeFilterTokenizeBatch(
+    items: list[tuple[str, bytes]],
+) -> list[tuple[str, str, TokenizedDocument | None, str | None]]:
+    """Decode and tokenize a batch of (blobKey, compressed) items, isolating per-doc errors."""
+    results: list[tuple[str, str, TokenizedDocument | None, str | None]] = []
+    for key, compressed in items:
+        try:
+            status, doc = _decodeFilterTokenize(compressed)
+            results.append((key, status, doc, None))
+        except Exception as error:
+            results.append((key, "error", None, f"{type(error).__name__}: {error}"))
+    return results
+
+
 def urlHashFromBlobKey(blobKey: str) -> bytes | None:
     """Extract the 16-byte url_hash digest from a parsed-doc object key ('docs/<hex>.pb.zst')."""
     if not blobKey.startswith("docs/") or not blobKey.endswith(".pb.zst"):
@@ -139,6 +153,7 @@ class DocumentTokenizerWorker(Worker):
         enableStemming: bool = True,
         dropStopwords: bool = False,
         minWordCount: int = 10,
+        batchSize: int = config.INDEX_TOKENIZE_BATCH_SIZE,
         onSkipped: Callable[[bytes], Awaitable[None]] | None = None,
     ):
         """Initialize multiprocessing tokenizer pool with optional preloaded authority_ranks."""
@@ -150,6 +165,7 @@ class DocumentTokenizerWorker(Worker):
         self._enableStemming = enableStemming
         self._dropStopwords = dropStopwords
         self._minWordCount = minWordCount
+        self._batchSize = max(1, batchSize)
         self._onSkipped = onSkipped
 
         self.inQueue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue(
@@ -186,7 +202,8 @@ class DocumentTokenizerWorker(Worker):
         await super().start(context)
         await self._log(
             f"Document tokenizer started (procs={self._processes}, "
-            f"conc={self._concurrency}, ranks={len(self._authorityRanks):,})",
+            f"conc={self._concurrency}, batch={self._batchSize}, "
+            f"ranks={len(self._authorityRanks):,})",
             source="doc-tokenizer",
         )
 
@@ -240,42 +257,61 @@ class DocumentTokenizerWorker(Worker):
         }
 
     async def _process(self, workerID: int):
-        """Pull raw .pb.zst payloads, run child-process tokenization, and forward docs."""
+        """Pull batches of raw .pb.zst payloads, tokenize in worker processes, and forward docs."""
         loop = asyncio.get_running_loop()
         while True:
-            key, compressed = await self.inQueue.get()
-            startedAt = self._markBusy(workerID, key)
+            firstItem = await self.inQueue.get()
+            batch: list[tuple[str, bytes]] = [firstItem]
+            while len(batch) < self._batchSize:
+                try:
+                    batch.append(self.inQueue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+
+            startedAt = self._markBusy(workerID, batch[0][0])
             hadError = False
             try:
                 assert self._executor is not None
-                status, doc = await loop.run_in_executor(
-                    self._executor, _decodeFilterTokenize, compressed
+                results = await loop.run_in_executor(
+                    self._executor, _decodeFilterTokenizeBatch, batch
                 )
-                self.processed += 1
-                if status == "ok" and doc is not None:
-                    self.tokenized += 1
-                    await self.outQueue.put(doc)
-                else:
-                    if status == "noindex":
-                        self.skippedNoindex += 1
-                    elif status == "thin":
-                        self.skippedThin += 1
-                    elif status == "shell":
-                        self.skippedShell += 1
+                for key, status, doc, errMsg in results:
+                    if status == "error":
+                        hadError = True
+                        self.errors += 1
+                        await self._log(
+                            f"Failed to tokenize {key}: {errMsg}",
+                            level="ERROR",
+                            source="doc-tokenizer",
+                        )
+                        continue
+                    self.processed += 1
+                    if status == "ok" and doc is not None:
+                        self.tokenized += 1
+                        await self.outQueue.put(doc)
                     else:
-                        self.skippedEmpty += 1
-                    if self._onSkipped is not None:
-                        digest = urlHashFromBlobKey(key)
-                        if digest is not None:
-                            await self._onSkipped(digest)
+                        if status == "noindex":
+                            self.skippedNoindex += 1
+                        elif status == "thin":
+                            self.skippedThin += 1
+                        elif status == "shell":
+                            self.skippedShell += 1
+                        else:
+                            self.skippedEmpty += 1
+                        if self._onSkipped is not None:
+                            digest = urlHashFromBlobKey(key)
+                            if digest is not None:
+                                await self._onSkipped(digest)
             except Exception as error:
                 hadError = True
-                self.errors += 1
+                self.errors += len(batch)
                 await self._log(
-                    f"Failed to tokenize {key}: {type(error).__name__}: {error}",
+                    f"Failed to tokenize batch of {len(batch)} starting at {batch[0][0]}: "
+                    f"{type(error).__name__}: {error}",
                     level="ERROR",
                     source="doc-tokenizer",
                 )
             finally:
                 self._markIdle(workerID, startedAt, error=hadError)
-                self._taskDone()
+                for _ in batch:
+                    self._taskDone()

@@ -129,8 +129,8 @@ class TestTokenizerSkippedCallback(unittest.IsolatedAsyncioTestCase):
         digest = b"\xcd" * 16
         key = f"docs/{digest.hex()}.pb.zst"
 
-        async def fakeRunInExecutor(_exec, _fn, _data):
-            return ("noindex", None)
+        async def fakeRunInExecutor(_exec, _fn, batch):
+            return [(k, "noindex", None, None) for k, _ in batch]
 
         loop = asyncio.get_running_loop()
         origRun = loop.run_in_executor
