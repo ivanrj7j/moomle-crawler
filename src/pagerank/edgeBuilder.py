@@ -60,6 +60,7 @@ class EdgeBuilder:
         self.linksSeen = 0
         self.edgesWritten = 0
         self.skippedSelf = 0
+        self.skippedEmpty = 0
 
     @property
     def outputDir(self) -> Path:
@@ -68,7 +69,6 @@ class EdgeBuilder:
     @property
     def flushEdgeThreshold(self) -> int:
         return self._flushEdgeThreshold
-        self.skippedEmpty = 0
 
     def __enter__(self) -> EdgeBuilder:
         """Enter context manager."""

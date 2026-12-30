@@ -12,6 +12,7 @@ import src.config as config
 
 from ..indexing import Tokenizer
 from ..pagerank import AuthorityRules, authorityKey, loadAuthorityRules
+from ..storage import decompressExtractedPage
 from .worker import Worker
 
 if TYPE_CHECKING:
@@ -69,8 +70,6 @@ def _decodeFilterTokenize(
 ) -> tuple[str, TokenizedDocument | None]:
     """Decompress, decode Protobuf, filter noise, attach authorityScore, and tokenize."""
     assert _WORKER_TOKENIZER is not None and _WORKER_RULES is not None
-    from ..storage import decompressExtractedPage
-
     page = decompressExtractedPage(compressed)
 
     meta = page.metadata

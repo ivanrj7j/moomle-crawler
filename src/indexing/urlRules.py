@@ -135,8 +135,6 @@ def siteKey(url: str) -> str:
 
 def canonicalUrl(url: str) -> str:
     """Canonicalize URLs to collapse tracking params, short aliases, and duplicate variants."""
-    from urllib.parse import urlparse
-
     p = urlparse(url)
     host = stripHostPort(p.netloc)
     if host.startswith("www."):

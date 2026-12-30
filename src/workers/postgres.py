@@ -9,7 +9,7 @@ import asyncpg
 
 import src.config as config
 
-from ..urlUtils import groupHost, hashKey16
+from ..urlUtils import extractRawHost, groupHost, hashKey16
 from .worker import Worker
 
 if TYPE_CHECKING:
@@ -29,8 +29,6 @@ def _hashKey(key: str) -> bytes:
 
 def _extractHost(url: str) -> str:
     """Return the grouped base domain for url (falling back to raw netloc)."""
-    from ..urlUtils import extractRawHost
-
     netloc = extractRawHost(url)
     return groupHost(netloc) if netloc else ""
 

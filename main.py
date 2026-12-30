@@ -484,9 +484,9 @@ async def runCrawl(
                 and objectStorageWorker.inQueue.empty()
                 and objectStorageWorker._metaQueue.empty()
                 and requestWorker.inQueue.empty()
-                and not any(s.isBusy for s in requestWorker.workerStats)
+                and not any(s.busy for s in requestWorker.workerStats)
                 and parserWorker.inQueue.empty()
-                and not any(s.isBusy for s in parserWorker.workerStats)
+                and not any(s.busy for s in parserWorker.workerStats)
                 and parserWorker.outQueue.empty()
             )
             if isDry:

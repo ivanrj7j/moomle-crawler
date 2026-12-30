@@ -12,14 +12,12 @@ from obstore.store import S3Store
 import src.config as config
 
 from ..models import ExtractedPage
+from ..storage import decompressExtractedPage, parsedDocKey
 from .objectStorage import buildS3Store
 from .worker import Worker
 
 if TYPE_CHECKING:
     from ..context import Context
-
-
-from ..storage import decompressExtractedPage, parsedDocKey
 
 
 def _encodeAndCompress(page: ExtractedPage, level: int) -> tuple[bytes, int, float]:
