@@ -126,7 +126,7 @@ class TestSegmentWriterAndMerger(unittest.TestCase):
                 authorityScore=0.1,
                 fields={"body": ["hello", "world", "test"]},
             )
-            writer._addAndMaybeFlushSync(doc)
+            writer._addDocumentSync(doc)
         self.assertLessEqual(len(writer._seenContentHashes), 3)
 
     def test_segmentMerger_acceptsLogFn(self):

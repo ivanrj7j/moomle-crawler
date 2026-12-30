@@ -89,7 +89,7 @@ async def _reportProgress(
             f"Indexed: {wst['docsIndexed']:,} (buf={wst['bufferedDocs']:,}, segs={wst['segmentsWritten']}, dup={wst['skippedDuplicates']:,}) | "
             f"ReadW: {readW['busyCount']}/{readW['concurrency']} (q={readW['inQueue']}, out={readW['outQueue']}) | "
             f"TokW: {tokW['busyCount']}/{tokW['concurrency']} (q={tokW['inQueue']}, out={tokW['outQueue']}) | "
-            f"SegW: {segW['busyCount']}/{segW['concurrency']} (q={segW['inQueue']}) | "
+            f"SegW: {segW['busyCount']}/{segW['concurrency']} (q={segW['inQueue']}, flush={wst['flushing']}) | "
             f"CPU: {cpu['processPct']:.0f}%/{cpu['processNormalizedPct']:.0f}% (sys {cpu['systemPct']:.0f}%) | "
             f"RAM: {mem['rssMb']:.0f}MB | "
             f"Loop: {loopInfo['lagMaxMs']:.1f}ms | "
@@ -275,9 +275,8 @@ async def runIndexing(
                 await asyncio.gather(relayRawTask, relayTokTask, return_exceptions=True)
                 await reader.stop()
                 await tokenizer.stop(force=forceStop)
-                if not forceStop:
-                    await writer.stop()
-                else:
+                await writer.stop(force=forceStop)
+                if forceStop:
                     _drainQueueNowait(indexedStatusWorker.inQueue)
                 await indexedStatusWorker.stop()
                 await resourceMonitor.stop()
