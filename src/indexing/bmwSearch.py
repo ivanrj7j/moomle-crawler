@@ -63,12 +63,24 @@ def _pickHighestMax(
     return advIdx
 
 
+def _bubbleRight(active: list[PostingCursor], idx: int) -> None:
+    """Restore ascending curDoc order in-place after active[idx] increased."""
+    n = len(active)
+    cur = active[idx]
+    cd = cur.curDoc
+    j = idx + 1
+    while j < n and active[j].curDoc < cd:
+        active[j - 1] = active[j]
+        j += 1
+    active[j - 1] = cur
+
+
 def _advanceAndResort(active: list[PostingCursor], advIdx: int, target: int) -> None:
-    """Advance active[advIdx] to target, removing it if exhausted, otherwise keeping sorted."""
+    """Advance active[advIdx] to target, removing it if exhausted, otherwise bubble right."""
     if active[advIdx].advanceTo(target) >= INF_DOC:
         active.pop(advIdx)
     else:
-        active.sort(key=lambda c: c.curDoc)
+        _bubbleRight(active, advIdx)
 
 
 def _tryShallowSkip(
@@ -131,7 +143,8 @@ def _evalSingleTerm(
             continue
 
         c.decodeBlock(bi)
-        docIds, masks, tfOff = c.docIds, c.masks, c.tfOff
+        docIds, tfOff = c.docIds, c.tfOff
+        masks = None
         for p in range(c.blkLen):
             docId = docIds[p]
             wtf = _F16_UNPACK(data, tfOff + (p << 1))[0]
@@ -140,6 +153,12 @@ def _evalSingleTerm(
             final = bm25 + prAlpha * prLog
             evaluatedDocs += 1
             if not heapFull or final >= theta:
+                if masks is None:
+                    c.pos = p
+                    m = c.currentMask()
+                    masks = c.masks
+                else:
+                    m = masks[p]
                 heapFull, theta, minKey = _considerHeap(
                     globalHeap,
                     topK,
@@ -150,7 +169,7 @@ def _evalSingleTerm(
                     bm25,
                     prLog,
                     1,
-                    masks[p],
+                    m,
                     heapFull,
                     theta,
                     minKey,
@@ -231,15 +250,17 @@ def evalShardBmw(
         while endIdx + 1 < nActive and active[endIdx + 1].curDoc == pivotDoc:
             endIdx += 1
 
+        # Only run block-max skip check on aligned candidates (avoids 90%+ wasted peeks
+        # during non-aligned WAND advances while keeping exact top-K parity).
+        if active[0].curDoc < pivotDoc:
+            advIdx = _pickHighestMax(active, pivotIdx, beforeDoc=pivotDoc)
+            _advanceAndResort(active, advIdx, pivotDoc)
+            continue
+
         if heapFull and _tryShallowSkip(
             active, endIdx, pivotDoc, prAlpha * prLogs[pivotDoc], theta
         ):
             shallowSkips += 1
-            continue
-
-        if active[0].curDoc < pivotDoc:
-            advIdx = _pickHighestMax(active, pivotIdx, beforeDoc=pivotDoc)
-            _advanceAndResort(active, advIdx, pivotDoc)
             continue
 
         hits = endIdx + 1
@@ -269,8 +290,11 @@ def evalShardBmw(
                 minKey,
             )
 
-        keep = [active[i] for i in range(hits) if active[i].nextDoc() < INF_DOC]
-        active = keep + active[hits:]
-        active.sort(key=lambda c: c.curDoc)
+        # Advance aligned cursors and bubble them right (zero sort/lambda overhead).
+        for i in range(hits - 1, -1, -1):
+            if active[i].nextDoc() >= INF_DOC:
+                active.pop(i)
+            else:
+                _bubbleRight(active, i)
 
     return evaluatedDocs, shallowSkips

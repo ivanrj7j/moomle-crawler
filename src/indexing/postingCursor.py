@@ -23,6 +23,7 @@ _POS_HDR_UNPACK = _POS_HDR_STRUCT.unpack_from
 def decodeDeltaVarintsSlice(data: bytes, start: int, end: int) -> list[int]:
     """Decode delta+varint docIds from a slice of raw postings.bin bytes."""
     out: list[int] = []
+    append = out.append
     idx = start
     prev = 0
     while idx < end:
@@ -30,7 +31,7 @@ def decodeDeltaVarintsSlice(data: bytes, start: int, end: int) -> list[int]:
         idx += 1
         if byte < 0x80:
             prev += byte
-            out.append(prev)
+            append(prev)
         else:
             res = byte & 0x7F
             shift = 7
@@ -42,19 +43,20 @@ def decodeDeltaVarintsSlice(data: bytes, start: int, end: int) -> list[int]:
                     break
                 shift += 7
             prev += res
-            out.append(prev)
+            append(prev)
     return out
 
 
 def decodeVarintsSlice(data: bytes, start: int, end: int) -> list[int]:
     """Decode unsigned LEB128 varints from a slice of raw bytes."""
     out: list[int] = []
+    append = out.append
     idx = start
     while idx < end:
         byte = data[idx]
         idx += 1
         if byte < 0x80:
-            out.append(byte)
+            append(byte)
         else:
             res = byte & 0x7F
             shift = 7
@@ -65,7 +67,7 @@ def decodeVarintsSlice(data: bytes, start: int, end: int) -> list[int]:
                 if b < 0x80:
                     break
                 shift += 7
-            out.append(res)
+            append(res)
     return out
 
 
@@ -172,6 +174,8 @@ class PostingCursor:
         "decodedBlk",
         "docIds",
         "tfOff",
+        "maskOff",
+        "maskEnd",
         "masks",
         "pos",
         "blkLen",
@@ -200,7 +204,9 @@ class PostingCursor:
         self.decodedBlk = -1
         self.docIds: list[int] = []
         self.tfOff = 0
-        self.masks: list[int] = []
+        self.maskOff = 0
+        self.maskEnd = 0
+        self.masks: list[int] | None = None
         self.pos = 0
         self.blkLen = 0
         self.curDoc = INF_DOC
@@ -211,18 +217,18 @@ class PostingCursor:
             self.decodeBlock(0)
 
     def decodeBlock(self, bi: int) -> None:
-        """Decode block bi's docIds and fieldMasks and position cursor at its first doc."""
+        """Decode block bi's docIds lazily (fieldMasks decoded only if a doc in bi is scored)."""
         self.blkIdx = bi
         dOff, dLen = self.docOffs[bi], self.docLens[bi]
-        mOff = self.maskOffs[bi]
-        mEnd = (
+        self.docIds = decodeDeltaVarintsSlice(self.data, dOff, dOff + dLen)
+        self.tfOff = self.tfOffs[bi]
+        self.maskOff = self.maskOffs[bi]
+        self.maskEnd = (
             self.docOffs[bi + 1] - _HDR_SIZE
             if bi + 1 < self.blockCount
             else len(self.data)
         )
-        self.docIds = decodeDeltaVarintsSlice(self.data, dOff, dOff + dLen)
-        self.tfOff = self.tfOffs[bi]
-        self.masks = decodeVarintsSlice(self.data, mOff, mEnd)
+        self.masks = None
         self.blkLen = len(self.docIds)
         self.pos = 0
         self.decodedBlk = bi
@@ -290,4 +296,8 @@ class PostingCursor:
         )
 
     def currentMask(self) -> int:
-        return self.masks[self.pos]
+        masks = self.masks
+        if masks is None:
+            masks = decodeVarintsSlice(self.data, self.maskOff, self.maskEnd)
+            self.masks = masks
+        return masks[self.pos]
