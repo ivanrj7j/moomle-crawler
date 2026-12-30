@@ -142,6 +142,22 @@ PAGERANK_EDGES_DIR = "data/pagerank/edges"
 # Local Parquet snapshot path for computed AuthorityRank/PageRank scores.
 PAGERANK_RANKS_PATH = "data/pagerank/ranks.parquet"
 
+# --- Indexing ---
+# Concurrent SeaweedFS fetch tasks when streaming raw .pb.zst documents into the indexer.
+INDEX_FETCH_CONCURRENCY = 48
+# Bounded in-memory queue depth between reader, tokenizer pool, and segment writer.
+INDEX_BUFFER_SIZE = 512
+# Worker processes for parallel zstd decode + Protobuf parse + tokenization.
+INDEX_PROCESSES = max(1, (os.cpu_count() or 2) // 2)
+# Documents buffered per immutable LSM segment before flushing to disk.
+INDEX_SEGMENT_DOCS = 5_000
+# Number of horizontal output shards created by SegmentMerger (docId % shardCount).
+INDEX_SHARD_COUNT = 4
+# Local directory holding intermediate flushed LSM segments.
+INDEX_SEGMENTS_DIR = "data/index/segments"
+# Local directory holding final merged serving shards (shard_0..shard_N).
+INDEX_SHARDS_DIR = "data/index"
+
 # --- Logging ---
 # Directory where buffered log files are written.
 LOG_DIR = "logs"

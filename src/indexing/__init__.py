@@ -12,4 +12,17 @@ from .indexBuilder import (
     encodeDeltaVarints,
     encodeVarint,
 )
+from .segmentIO import (
+    DOCSTORE_BLOCK_SIZE,
+    DisplayDoc,
+    TermBinEntry,
+    iterTermsBin,
+    readDocMeta,
+    readDocStoreRecord,
+    readSegmentManifest,
+    unpackPositionList,
+    unpackPostingBlocks,
+    writeSegmentFiles,
+)
+from .segmentMerger import SegmentMerger
 from .tokenizer import Tokenizer
