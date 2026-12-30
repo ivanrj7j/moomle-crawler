@@ -113,7 +113,7 @@
 \fancyhf{}
 \fancyhead[L]{\small\itshape\color{TextMuted}Moomle: Web Crawler and Search Engine}
 \fancyhead[R]{\small\itshape\color{TextMuted}Ivan, Mathew, \& Ananya}
-\fancyfoot[L]{\small\color{TextMuted}CSE Department (AIML) \textperiodcentered\ Technical Progress Report \textperiodcentered\ Dec 29, 2026}
+\fancyfoot[L]{\small\color{TextMuted}CSE Department (AIML) \textperiodcentered\ Technical Progress Report \textperiodcentered\ Dec 30, 2026}
 \fancyfoot[R]{\small\color{AccentNavy}\textbf{\thepage}}
 \renewcommand{\headrulewidth}{0.4pt}
 \renewcommand{\headrule}{\hbox to\headwidth{\color{RuleGray}\leaders\hrule height \headrulewidth\hfill}}
@@ -186,8 +186,8 @@
   {\LARGE\bfseries\color{AccentNavy} Moomle: Web Crawler and Search Engine}\\[5pt]
   {\large\color{TextMuted} Engineering Logs, Large-Scale Web Graph Findings, and Team Roadmap}\\[11pt]
   {\normalsize\bfseries\color{TextDark} Ivan Raphel Jaison, Mathew Antony, and Ananya Gopal}\\[2pt]
-  {\small\itshape\color{TextMuted} CSE Department (AIML) \quad\textperiodcentered\quad December 29, 2026}\\[2pt]
-  {\footnotesize\color{TextMuted}\code{github.com/ivanrj7j/moomle-crawler} \quad\textperiodcentered\quad Branch: \code{feat/pagerank}}
+  {\small\itshape\color{TextMuted} CSE Department (AIML) \quad\textperiodcentered\quad December 30, 2026}\\[2pt]
+  {\footnotesize\color{TextMuted}\url{https://github.com/ivanrj7j/moomle-crawler} \quad\textperiodcentered\quad Branch: \code{feat/indexing}}
 \end{center}
 
 \vspace{4pt}
@@ -196,11 +196,11 @@
 
 % Abstract
 \noindent\textbf{\small\color{AccentNavy}ABSTRACT---}{\small
-This report documents the implementation progress, experimental engineering logs (December 26--29, 2026), and empirical web-graph findings for \textbf{Moomle}, a single-node-efficient, horizontally scalable web crawler and search engine. Replacing lock-heavy database queues and batch MapReduce frameworks with host-partitioned Apache Kafka streams, asynchronous Python workers, C-accelerated HTML parsing (\code{selectolax}), Protobuf/\code{zstd} object storage on SeaweedFS, and offline DuckDB graph scoring, Moomle has already completed and verified its entire ingestion, extraction, and authority-ranking pipeline on commodity hardware. Over live 40-minute crawls, throughput reached \textbf{72.6 avg / 172.7 peak pages/s} ($\sim$261,000 pages/hour), exceeding the proposal's 180,000 pages/hour target by 45\%. The extraction stage processed \textbf{726,483 pages} (81.5M raw links) into compact \textbf{4.4\,KB median} \code{.pb.zst} documents with zero decode errors across a 1,000-sample audit. Finally, an offline AuthorityRank pass over \textbf{328,169 authority nodes} and \textbf{607,244 dofollow edges} converged in \textbf{3.35\,s} in DuckDB with zero additional server infrastructure. Beyond validating project feasibility, this document serves as a concise operational guide and prioritized roadmap for the team as work transitions to vector indexing, Rust-based retrieval, and sub-10\,ms sharded search.
+This report documents the implementation progress, experimental engineering logs (December 26--30, 2026), web-graph analysis, and live search-engine benchmarks for \textbf{Moomle}, a single-node-efficient, horizontally scalable web crawler and search engine. Replacing lock-heavy database queues and batch MapReduce frameworks with host-partitioned Apache Kafka streams, asynchronous Python workers, C-accelerated HTML parsing (\code{selectolax}), Protobuf/\code{zstd} object storage on SeaweedFS, DuckDB graph scoring, and a custom authority-sorted sharded inverted index, Moomle now runs \textbf{end-to-end from crawling to ranked search results} on commodity hardware. Over live 40-minute crawls, throughput reached \textbf{72.6 avg / 172.7 peak pages/s} ($\sim$261,000 pages/hour). Extraction processed \textbf{726,483 pages} (81.5M raw links) into \textbf{4.4\,KB median} \code{.pb.zst} documents, and AuthorityRank converged over \textbf{328,169 nodes} and \textbf{607,244 dofollow edges} in \textbf{3.35\,s}. On December 30, the lexical indexer indexed \textbf{623,452 deduplicated documents} into \textbf{4 balanced horizontal shards (3.39\,GB, 5.71\,KB/doc)}. Across a 40-query test suite, sparse \code{terms.idx} lookups (\textbf{0.1\,ms} mean), exact \textbf{Block-Max WAND} pruning (\textbf{94.7\%} postings pruned), and \code{mmap} partial-parse hydration cut full end-to-end latency from \textbf{$\sim$1,327\,ms} to \textbf{46.0\,ms median} (\textbf{28.8$\times$}), while \textbf{Config~C} reranking boosted page-1 host diversity from \textbf{5.33 to 7.60/10} and eliminated social-hub hijacks (\code{FB \#1: 6 $\rightarrow$ 0}, \code{Bsky \#1: 2 $\rightarrow$ 0}).
 }
 
 \vspace{4pt}
-\noindent{\small\textit{\textbf{Index Terms---}}Distributed Web Crawling, Apache Kafka, SeaweedFS, Protocol Buffers, DuckDB, PageRank, Multi-Tenant Authority Graphs, Information Retrieval.}
+\noindent{\small\textit{\textbf{Index Terms---}}Distributed Web Crawling, Apache Kafka, SeaweedFS, Protocol Buffers, DuckDB, PageRank, Inverted Index, Block-Max WAND, Information Retrieval.}
 
 \vspace{6pt}
 {\color{RuleGray}\hrule height 0.5pt}
@@ -214,19 +214,19 @@ This report documents the implementation progress, experimental engineering logs
   {\scriptsize\color{TextMuted} 261k/hr (target: 180k/hr)}
 \end{minipage}\hfill
 \begin{minipage}[t]{0.24\textwidth}\centering
-  {\Large\bfseries\color{AccentNavy} 726,483}\\[2pt]
-  {\scriptsize\sffamily\bfseries\color{AccentTeal} EXTRACTED PAGES}\\[1pt]
-  {\scriptsize\color{TextMuted} 4.4\,KB median \code{.pb.zst}}
+  {\Large\bfseries\color{AccentNavy} 623,452}\\[2pt]
+  {\scriptsize\sffamily\bfseries\color{AccentTeal} INDEXED DOCS}\\[1pt]
+  {\scriptsize\color{TextMuted} 4 shards \textperiodcentered\ 3.39\,GB}
 \end{minipage}\hfill
 \begin{minipage}[t]{0.24\textwidth}\centering
-  {\Large\bfseries\color{AccentNavy} 328,169}\\[2pt]
-  {\scriptsize\sffamily\bfseries\color{AccentTeal} AUTHORITY NODES}\\[1pt]
-  {\scriptsize\color{TextMuted} 607,244 dofollow edges}
+  {\Large\bfseries\color{AccentNavy} 0.1 ms}\\[2pt]
+  {\scriptsize\sffamily\bfseries\color{AccentTeal} TERM LOOKUP}\\[1pt]
+  {\scriptsize\color{TextMuted} \code{terms.idx} (10.4M terms)}
 \end{minipage}\hfill
 \begin{minipage}[t]{0.24\textwidth}\centering
-  {\Large\bfseries\color{AccentNavy} 3.35 s}\\[2pt]
-  {\scriptsize\sffamily\bfseries\color{AccentTeal} PAGERANK RUNTIME}\\[1pt]
-  {\scriptsize\color{TextMuted} 19 iters to converge}
+  {\Large\bfseries\color{AccentNavy} 46.0 ms}\\[2pt]
+  {\scriptsize\sffamily\bfseries\color{AccentTeal} FULL E2E P50}\\[1pt]
+  {\scriptsize\color{TextMuted} 28.8$\times$ vs.\ baseline}
 \end{minipage}
 \end{center}
 
@@ -247,11 +247,11 @@ This report documents the implementation progress, experimental engineering logs
 
 The core thesis of the Moomle proposal is that a modern, polite web crawler and ranked search engine does \textbf{not} require a multi-node Hadoop/MapReduce cluster (such as the 10-node Humkinar baseline cited in the proposal). By combining domain-keyed streaming queues, asynchronous network I/O, compiled C HTML parsing, compressed object storage, and vectorized offline analytics, a single 16\,GB RAM host should sustain production-scale ingestion and low-latency retrieval.
 
-As of December 29, 2026, \textbf{all three upstream stages---crawling, content extraction, and graph authority ranking---are implemented, benchmarked, and populated with real web data.} Table~\ref{tab:scorecard} maps each original proposal objective against its measured engineering outcome.
+As of December 30, 2026, \textbf{all four core lexical stages---crawling, content extraction, graph authority ranking, and sharded BM25F/BMW search---are implemented, benchmarked, and populated with real web data.} Table~\ref{tab:scorecard} maps each original proposal objective against its measured engineering outcome.
 
 \begin{table}[H]
 \centering
-\caption{Comparison of original proposal objectives against measured single-node results (December 29, 2026).}
+\caption{Comparison of original proposal objectives against measured single-node results (December 30, 2026).}
 \label{tab:scorecard}
 \footnotesize
 \begin{tabularx}{\textwidth}{@{}>{\bfseries\raggedright\arraybackslash}p{3.0cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X c@{}}
@@ -288,18 +288,18 @@ Semantic Frontier &
   \status{TextMuted}{PLANNED} \\
 Vectors \& Keywords &
   Keyword extraction and dense embeddings &
-  Intentionally decoupled to a dedicated worker reading \code{moomle-parsed} &
+  Decoupled to a separate GPU batch job (native BPE tokenizer, dedup by \code{contentHash}) &
   \status{AccentRust}{NEXT UP} \\
 Sharded Retrieval &
-  Rust LSM index, FST, SIMD-BP128, BMW ($<$10\,ms) &
-  Unblocked: both \code{moomle-parsed} and \code{authority\_ranks} are live &
-  \status{TextMuted}{PLANNED} \\
+  LSM index, FST, BP128, BMW ($<$10\,ms target) &
+  \textbf{Python prototype live:} 4 shards (\textbf{623,452 docs}, 3.39\,GB), \code{terms.idx} (\textbf{0.1\,ms}), exact BMW, Config~C (\textbf{46.0\,ms} p50 full E2E); Rust port planned &
+  \status{AccentTeal}{PROTOTYPE} \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 \begin{notebox}{Key Takeaway on Project Viability}
-Every major systems risk identified in the proposal---lock contention in PostgreSQL, parser CPU saturation, raw HTML bloat, and graph-ranking memory overhead---has been resolved with measured data on a single host. Cross-system reconciliation between Kafka, PostgreSQL, and SeaweedFS verified \textbf{zero lost rows (\code{diff = 0})}. The project is fully positioned to deliver the indexing, vector, and sub-10\,ms retrieval stages next.
+Every major systems risk identified in the proposal---lock contention in PostgreSQL, parser CPU saturation, raw HTML bloat, graph-ranking memory overhead, and inverted-index retrieval speed---has been validated with measured data on a single host. Cross-system reconciliation verified \textbf{zero lost rows (\code{diff = 0})}, and the \textbf{623k-doc sharded index} already delivers \textbf{6.8--46.0\,ms} responses for half of all queries in pure Python, leaving a clear path to sub-10\,ms latency via block-indexed positions and a Rust kernel.
 \end{notebox}
 
 % ----------------------------------------------------------------------------
@@ -331,11 +331,11 @@ Moomle decouples network I/O, CPU-bound extraction, offline graph computation, a
   \node[built,right=of s3Parsed] (pr) {\textbf{3. PageRank}\\{\code{pagerank.py}}\\{\tiny DuckDB + Parquet}};
   \node[store,right=of pr] (pgRanks) {\textbf{PostgreSQL}\\{\code{authority\_ranks}}\\{\tiny 328,169 rows}};
 
-  % Row 3: Planned Retrieval
-  \node[planned,below=11mm of ext] (vec) {\textbf{4. Vectors \& KW}\\(Next Worker)\\{\tiny embeddings + keywords}};
-  \node[planned,right=of vec] (idx) {\textbf{5. Rust Indexer}\\(Planned)\\{\tiny LSM + FST + BP128}};
-  \node[planned,right=of idx] (shd) {\textbf{6. Search Shards}\\(Planned)\\{\tiny Block-Max WAND}};
-  \node[planned,right=of shd] (brk) {\textbf{7. Query Broker}\\(Planned)\\{\tiny $<$10\,ms scatter-gather}};
+  % Row 3: Indexing, Search & Planned Upgrades
+  \node[built,below=11mm of ext] (idx) {\textbf{4. Lexical Indexer}\\{\code{index.py}}\\{\tiny float16 \textperiodcentered\ 623k docs}};
+  \node[built,right=of idx] (shd) {\textbf{5. Search Shards}\\{\code{ShardSearcher}}\\{\tiny 4 shards \textperiodcentered\ 3.39\,GB}};
+  \node[built,right=of shd] (brk) {\textbf{6. BMW + Rerank}\\{\code{Config C}}\\{\tiny 46\,ms p50 (Python)}};
+  \node[planned,right=of brk] (vec) {\textbf{7. Vectors / API}\\(Planned)\\{\tiny GPU batch + Rust + cache}};
 
   % Arrows
   \draw[arr] (main) -- (kUrls);
@@ -345,14 +345,14 @@ Moomle decouples network I/O, CPU-bound extraction, offline graph computation, a
   \draw[arr] (ext) -- (s3Parsed);
   \draw[arr] (s3Parsed) -- (pr);
   \draw[arr] (pr) -- (pgRanks);
+  \draw[arr] (s3Parsed.south) -- ++(0,-3.5mm) -| (idx.north);
+  \draw[arr] (pgRanks.south) -- ++(0,-3.5mm) -| (idx.north);
+  \draw[arr] (idx) -- (shd);
+  \draw[arr] (shd) -- (brk);
   \draw[darr] (s3Parsed.south) -- ++(0,-3.5mm) -| (vec.north);
-  \draw[darr] (vec) -- (idx);
-  \draw[darr] (s3Parsed.south) -- ++(0,-3.5mm) -| (idx.north);
-  \draw[darr] (pgRanks.south) -- ++(0,-3.5mm) -| (shd.north);
-  \draw[darr] (idx) -- (shd);
-  \draw[darr] (shd) -- (brk);
+  \draw[darr] (brk) -- (vec);
 \end{tikzpicture}
-\caption{End-to-end Moomle pipeline architecture. Solid shaded boxes are implemented and populated with live data; white boxes are durable backing stores; dashed boxes denote planned retrieval stages.}
+\caption{End-to-end Moomle pipeline architecture (December 30, 2026). Solid shaded boxes are implemented and populated with live data; white boxes are durable backing stores; dashed boxes denote planned vector, caching, and Rust serving stages.}
 \label{fig:arch}
 \end{figure}
 
@@ -373,6 +373,8 @@ Crawler & Async infinite crawl, Mercator politeness, circuit breaker, TUI & \cod
 Extractor & Fused 6-proc Protobuf extraction, S3 cleanup, dual status sync & \code{uv run python extract.py} \\
 PageRank & Builds Parquet edge shards, scores in DuckDB, syncs Postgres & \code{uv run python pagerank.py} \\
 Fast Re-score & Re-scores existing shards with updated rules/params ($\sim$14\,s) & \code{... --skip-build --replace-stale} \\
+Indexer & Builds 5k-doc segments \& merges 4 shards + \code{terms.idx} & \code{uv run python index.py} \\
+Search Engine & \code{ShardSearcher}, \code{TermIndex}, exact BMW, Config~C \code{Reranker} & \code{src/indexing/shardSearcher.py}, \code{reranker.py} \\
 PostgreSQL & Tables: \code{urls}, \code{raw\_pages}, \code{authority\_ranks} & \code{postgres-moomle} (\code{:5433}) \\
 Apache Kafka & Topics: \code{urls-to-crawl}, \code{raw-pages}, \code{parsed-documents} & \code{moomle-kafka} (\code{:9094}) \\
 SeaweedFS (S3) & Buckets: \code{moomle-pages} (temp) and \code{moomle-parsed} & \code{moomle-seaweedfs} (\code{:8333}) \\
@@ -380,8 +382,6 @@ Rules \& Config & Authority folding rules, domain blacklist, Protobuf schema & \
 \bottomrule
 \end{tabularx}
 \end{table}
-
-\textbf{Repository Conventions.} Use \code{camelCase} consistently for Python functions, variables, parameters, JSON keys, and \code{.proto} fields; leading underscores (\code{\_}) for private helpers; and \code{UPPER\_SNAKE\_CASE} only for constants in \code{src/config.py}. Keep plain re-exports in \code{\_\_init\_\_.py} (no \code{\_\_all\_\_} or redundant \code{as} aliases). Manage dependencies via \code{uv run} (Python 3.12+) and lint with \code{uv run ruff check}. Local Parquet outputs (\code{/data/}) and generated \code{*\_pb2.py} files are gitignored. Daily logs live in \code{docs/logs/YYYY-MM-DD.md}, and deep EDA reports live in \code{docs/findings/}.
 
 % ----------------------------------------------------------------------------
 % SECTION 3: PHASE 1 — CRAWLER ENGINEERING LOG (DEC 26–27)
@@ -727,11 +727,186 @@ Analyzing \textbf{328,169 ranked authorities}, \textbf{807,485 unique folded edg
 \end{enumerate}
 
 % ----------------------------------------------------------------------------
-% SECTION 7: FUTURE ROADMAP & TEAM PLAN
+% SECTION 7: PHASE 4 — SHARDED INDEXING, BMW RETRIEVAL & RANKING (DEC 30)
+% ----------------------------------------------------------------------------
+\section{Phase 4 Engineering Log: Indexing, BMW Search \& Ranking (Dec 30)}
+
+\subsection{Architecture, Tokenizer Audit \& Memory Optimization}
+Branch \code{feat/indexing} (\code{e1b5287} $\rightarrow$ \code{0901ed1}) separates \textbf{GPU dense vectorization} (model-native BPE tokenizer, deduplicated by \code{contentHash}) from \textbf{CPU lexical indexing} (word-level tokenizer, stopwords retained, English-only light stemming). Shards are stored as immutable local \code{mmap}-ready files (\code{terms.idx}/\code{terms.bin}, \code{postings.bin}, \code{positions.bin}, \code{docmeta.bin}, zstd-blocked \code{docstore.bin}/\code{idx}) rather than live S3 range GETs.
+
+\begin{itemize}
+  \item \textbf{5,000-doc real-corpus tokenizer audit (\code{e1b5287}):} Five real-world defects were identified and fixed with $<$1\% overhead (159.3\,docs/s, p50\,=\,2.46\,ms, 0 errors): Indic \code{Mn}/\code{Mc} combining marks shattering Devanagari/Malayalam words; URL percent-encoding byte noise (\code{d8}, \code{d9}, \code{a7}); body SHA hex hashes ($\ge$32 chars); over-broad dotted/date tech tokens (\code{euronews.rs}, \code{sep-2026}); and stemmer \code{-as}/\code{-os} stripping (\code{christmas}, \code{cmos}, \code{atlas}).
+  \item \textbf{\code{IndexBuilder} quantization \& layout (\code{d85ea0b}):} Migrating from Python \code{list}/dataclasses to flat \code{array.array} buffers, LEB128 delta-varint \code{bytearray}s, and clamped \textbf{\code{float16}} \code{weightedTf} (exact quantized value used for BMW upper bounds) cut \code{addDocument()} RSS by \textbf{4.5$\times$} (\textbf{+737 $\rightarrow$ +175\,MB}) and shrank encoded postings to \textbf{4.25\,B/posting} (\textbf{4.0\,KB/doc} with positions). \code{docId}s are sorted by \textbf{descending \code{authorityScore}} by default so authoritative pages sit at the front of every posting list.
+  \item \textbf{Full build \& \code{SegmentMerger} optimization (\code{02e0300}):} \code{index.py} processed all \textbf{726,483} documents in \textbf{3,657.69\,s (198.6\,docs/s, \code{miss=0, err=0})}, filtering 56,502 duplicates, 33,170 \code{noindex}, 10,332 thin, and 3,027 login/share shells to emit \textbf{623,452 indexed docs} across 125 segments (5.05\,GB). Replacing per-doc random \code{docstore.bin} opens with sequential \code{iterDocStoreRecords()} dropped Step~2 from $\sim$45--90\,min to \textbf{8.0\,s}; adding raw position copying merged all 125 segments into \textbf{4 balanced shards (3.39\,GB, $-33\%$)} in \textbf{883.53\,s (14.7\,min)}.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{Final 4-shard production index footprint (\code{623,452} deduplicated docs, \code{5.71\,KB/doc}). All shards verified strictly sorted by descending \code{authorityScore} (\code{0.008962 $\rightarrow$ 0.000000}), balanced avg.\ lengths (\code{1218.5--1226.8}), and exact doc conservation.}
+\label{tab:shards}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r r r r r r r@{}}
+\toprule
+\textbf{\color{AccentNavy}Shard} & \textbf{\color{AccentNavy}Docs} & \textbf{\color{AccentNavy}Terms} & \textbf{\color{AccentNavy}\code{terms.idx}} & \textbf{\color{AccentNavy}\code{terms.bin}} & \textbf{\color{AccentNavy}\code{postings}} & \textbf{\color{AccentNavy}\code{positions}} & \textbf{\color{AccentNavy}\code{meta+ds}} & \textbf{\color{AccentNavy}Total} \\
+\midrule
+\code{shard\_0} & 155,863 & 2,561,038 & 1.62\,MB & 139.7\,MB & 298.8\,MB & 401.4\,MB & 25.7\,MB & \textbf{867.2\,MB} \\
+\code{shard\_1} & 155,863 & 2,628,958 & 1.67\,MB & 143.5\,MB & 300.4\,MB & 401.6\,MB & 25.7\,MB & \textbf{872.8\,MB} \\
+\code{shard\_2} & 155,863 & 2,596,755 & 1.65\,MB & 141.9\,MB & 299.8\,MB & 400.3\,MB & 25.7\,MB & \textbf{869.4\,MB} \\
+\code{shard\_3} & 155,863 & 2,603,577 & 1.66\,MB & 142.5\,MB & 299.7\,MB & 402.0\,MB & 25.7\,MB & \textbf{871.6\,MB} \\
+\midrule
+\textbf{Total} & \textbf{623,452} & \textbf{10.39M*} & \textbf{6.60\,MB} & \textbf{567.6\,MB} & \textbf{1,198.7\,MB} & \textbf{1,605.3\,MB} & \textbf{102.8\,MB} & \textbf{3.40\,GB} \\
+\bottomrule
+\end{tabularx}
+{\scriptsize\color{TextMuted}*Sum of per-shard term entries (\code{324,699} sparse anchors built in \textbf{4.16\,s} at \code{stride=32}; \code{3.39\,GB} core + \code{6.60\,MB} \code{terms.idx}).}
+\end{table}
+
+\subsection{40-Query Latency Engineering: From 1.4\,s Cold to 46\,ms Median}
+We refactored retrieval into five cohesive, single-responsibility modules (cursor decoding, Block-Max WAND execution, shard orchestration, URL/authority rules, and reranking) following a clean \textbf{5-phase Scatter--Gather lifecycle}: \emph{Phase~0} cache check (deferred), \emph{Phase~1} tokenize + \code{terms.idx} lookup, \emph{Phase~2} per-shard exact Block-Max WAND, \emph{Phase~3} merge + \code{positions.bin} phrase + Config~C dedup/diversity, and \emph{Phase~4} grouped \code{mmap} hydration. Every optimization below preserved \textbf{40/40 exact top-150 parity} against the exhaustive baseline:
+
+\begin{enumerate}
+  \item \textbf{Bounded Min-Heap (\code{K=150}):} Replaced two full \code{O(N log N)} dict sorts (514.7\,ms mean) with a tuple min-heap + cached \code{minFinal} float guard, cutting sort/heap time \textbf{27.7$\times$} (18.6\,ms) and halving scoring GC overhead (394.4 $\rightarrow$ 202.8\,ms).
+  \item \textbf{Exact Block-Max WAND:} Combined \code{postings.bin} block \code{maxScore} headers with \textbf{monotonic PageRank upper bounds} ($\alpha \cdot \text{prLog}(\text{docId})$) enabled by descending-authority \code{docId}s. Fixed two tied-\code{curDoc} loop bugs (extending \code{pivotEnd} across ties and requiring \code{curDoc < pivotDoc} on non-aligned advances). Pruned \textbf{94.7\%} of all postings (\code{669,456 / 12.68M} scored).
+  \item \textbf{Two-Tier Sparse Term Index (\code{terms.idx}, \code{f55e91f}):} Mirrors Lucene's \code{.tip $\rightarrow$ .tim} design using C-speed \code{bisect\_right} over 1-in-32 anchors + bounded \code{mmap(terms.bin)} scan. Cut cold per-query lookup (all 4 shards) from \textbf{1,233.5\,ms $\rightarrow$ 0.1\,ms} (\textbf{$\sim$12,000$\times$}).
+  \item \textbf{Scalable \code{mmap} Partial-Parse Hydration (\code{4b717b6}):} Profiling showed \code{json.loads()} parsed all 128 lines per touched block (82.9\,ms vs.\ 1.2\,ms needed) plus random \code{seek}/\code{read} syscalls (59.4\,ms). Mapping \code{docstore.bin}, grouping by \code{(shardIdx, blockIdx)}, and parsing \emph{only} requested lines cut \code{Hyd150} \textbf{5.8$\times$} (61.5 $\rightarrow$ \textbf{10.7\,ms} mean). Lowered \code{DOCSTORE\_BLOCK\_SIZE} to \code{32} for future builds.
+  \item \textbf{\code{cProfile} Exact BMW Tuning (\code{0901ed1}):} Lazy \code{fieldMask} decoding (only on first scored doc in a block), bound \code{append}, aligned-only \code{\_tryShallowSkip()} (eliminating 98\% wasted peeks), and in-place \code{\_bubbleRight()} cut \code{BMW Compute} mean from 86.0 $\rightarrow$ \textbf{59.0\,ms} (max 467.7 $\rightarrow$ \textbf{305.4\,ms}).
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.49\textwidth}
+\begin{tikzpicture}
+  \begin{axis}[
+    moomleAxis,
+    ybar,
+    bar width=16pt,
+    width=\textwidth,
+    height=4.7cm,
+    ymin=0, ymax=1600,
+    title={Median Single-Query Latency (ms, Log-Free)},
+    ylabel={Latency (ms)},
+    symbolic x coords={Cold Base,v2 Heap,v3 BMW,v4 Full E2E},
+    xtick=data,
+    enlarge x limits=0.22,
+    nodes near coords,
+    nodes near coords style={font=\scriptsize\bfseries,color=AccentNavy}
+  ]
+    \addplot[fill=AccentNavy,draw=AccentNavy] coordinates {
+      (Cold Base,1327)
+      (v2 Heap,94)
+      (v3 BMW,25.5)
+      (v4 Full E2E,46.0)
+    };
+  \end{axis}
+\end{tikzpicture}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.49\textwidth}
+\begin{tikzpicture}
+  \begin{axis}[
+    moomleAxis,
+    xbar,
+    bar width=9pt,
+    width=\textwidth,
+    height=4.7cm,
+    xmin=0, xmax=72,
+    title={Current v4 Mean Latency by Phase (ms)},
+    xlabel={Mean Time (ms) across 40 Queries},
+    symbolic y coords={Lookup,Post Read,Rerank,Hydrate150,Positions,BMW Compute},
+    ytick=data,
+    xmajorgrids=true,
+    ymajorgrids=false,
+    nodes near coords,
+    nodes near coords style={font=\scriptsize\bfseries,color=AccentNavy},
+    enlarge y limits=0.14
+  ]
+    \addplot[fill=AccentTeal,draw=AccentTeal] coordinates {
+      (0.1,Lookup) (0.9,Post Read) (7.7,Rerank)
+      (10.7,Hydrate150) (57.6,Positions) (59.0,BMW Compute)
+    };
+  \end{axis}
+\end{tikzpicture}
+\end{minipage}
+\caption{\textbf{Left:} Cold Config~C baseline ($\sim$1,327\,ms p50) vs.\ pure retrieval milestones (\code{v2}/\code{v3}, no \code{terms.bin}/positions/rerank) and \textbf{current \code{v4} full end-to-end} (\textbf{46.0\,ms p50}, \textbf{28.8$\times$} faster). \textbf{Right:} Only \code{BMW Compute} (59.0\,ms) and flat \code{positions.bin} (57.6\,ms) remain significant; lookup, read, hydration, and reranking sum to just \textbf{19.4\,ms}.}
+\label{fig:search-perf}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Full percentile latency report across all 40 queries (\code{623,452} docs, \code{alpha=0.12}, Config~C, RSS\,=\,\code{133.7\,MB}).}
+\label{tab:percentiles}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X r r r r r r r r r@{}}
+\toprule
+\textbf{\color{AccentNavy}Phase / Version (ms)} & \textbf{\color{AccentNavy}min} & \textbf{\color{AccentNavy}p25} & \textbf{\color{AccentNavy}p50} & \textbf{\color{AccentNavy}p75} & \textbf{\color{AccentNavy}p90} & \textbf{\color{AccentNavy}p95} & \textbf{\color{AccentNavy}p99} & \textbf{\color{AccentNavy}max} & \textbf{\color{AccentNavy}mean} \\
+\midrule
+Cold \code{terms.idx} lookup & 0.1 & --- & --- & --- & --- & --- & --- & 0.2 & \textbf{0.1} \\
+Tokenize + Postings Read & 0.2 & 0.3 & 0.6 & 1.2 & 1.8 & 2.5 & 2.7 & 2.8 & \textbf{0.9} \\
+BMW Compute (\code{evalShardBmw}) & 0.4 & 3.5 & 22.5 & 78.9 & 205.9 & 226.5 & 276.4 & 305.4 & \textbf{59.0} \\
+Hydrate 150 (\code{mmap}, partial) & 2.1 & 7.3 & 11.2 & 12.9 & 15.7 & 16.6 & 30.2 & 37.5 & \textbf{10.7} \\
+\code{positions.bin} (multi-word) & 0.0 & 0.0 & 4.1 & 130.6 & 180.1 & 254.7 & 260.5 & 260.6 & \textbf{57.6} \\
+Rerank (Config~C) & 2.4 & 2.9 & 8.5 & 11.2 & 13.0 & 15.1 & 15.6 & 15.7 & \textbf{7.7} \\
+\midrule
+\code{v1} Double Sort \textit{(no lkp/pos)} & 9.3 & 58.0 & 336.3 & 1,911.9 & 2,322.3 & 2,626.7 & 2,730.4 & 2,747.8 & 922.0 \\
+\code{v3} First BMW \textit{(Hyd10 only)} & 6.2 & 9.5 & 25.5 & 89.0 & 266.3 & 286.4 & 366.4 & 404.4 & 77.5 \\
+\textbf{\code{v4} Full E2E (+lkp+pos+C)} & \textbf{6.8} & \textbf{20.1} & \textbf{46.0} & \textbf{217.3} & \textbf{413.1} & \textbf{492.9} & \textbf{561.9} & \textbf{587.3} & \textbf{136.0} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Entity/Navigational E2E Highlights:} \code{microsoft} (\textbf{6.7\,ms}), \code{google} (\textbf{7.2\,ms}), \code{amazon} (\textbf{10.0\,ms}), \code{apple} (\textbf{10.2\,ms}), \code{spotify} (\textbf{10.7\,ms}), \code{python} (\textbf{11.6\,ms}), \code{Blackpink} (\textbf{12.9\,ms}), \code{sony} (\textbf{17.7\,ms}), \code{netflix} (\textbf{19.7\,ms}), \code{ariana grande} (\textbf{30.3\,ms}), \code{github.com} (\textbf{33.4\,ms}), \code{theguardian.com} (\textbf{34.6\,ms}), and \code{youtube.com} (\textbf{35.4\,ms}). The entire jump above \code{p50} stems from just 4--5 stopword-heavy multi-word queries scanning flat \code{positions.bin} slices and Python BMW bytecode.
+
+\subsection{Ranking Quality Findings \& Config~C Ablation}
+Testing our 40-query suite (8 categories: previous 9, health incl.\ \emph{``i have cough''}, lifestyle, finance, tech, science, people, navigational replacing blocked \code{reddit.com} with \code{theguardian.com}, and 10 companies) exposed four systematic flaws at \code{alpha=0.35}: social-hub hijacking (\code{facebook.com}/\code{youtube.com}/\code{bsky.app} jumping +500 to +1,843 ranks), single-host saturation (\code{10/10} YouTube on \code{netflix}/\code{taylor swift}; \code{9/10} Lonely Planet on Japan travel), duplicate URL variants (\code{youtu.be}, Amazon \code{?tag=}, \code{?tab=p1}, \code{?useparsoid=0}), and missing phrase proximity. Table~\ref{tab:ablation} isolates each fix in \textbf{Config~C}:
+
+\begin{table}[H]
+\centering
+\caption{40-query ranking ablation across 400 page-1 slots (\code{alpha} sweep confirmed \code{0.12} peaks \code{hosts@10}; \code{0.08/0.15/0.20} scored \code{7.60/7.58/7.55}).}
+\label{tab:ablation}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\bfseries\raggedright\arraybackslash}X r r r r r r@{}}
+\toprule
+\textbf{\color{AccentNavy}Configuration} & \textbf{\color{AccentNavy}Hosts@10} & \textbf{\color{AccentNavy}FB \#1} & \textbf{\color{AccentNavy}Bsky \#1} & \textbf{\color{AccentNavy}YT / 400} & \textbf{\color{AccentNavy}Dupes Rm.} & \textbf{\color{AccentNavy}Exact Phr.} \\
+\midrule
+Base (\code{alpha=0.35}, raw BMW) & 5.33 & 6 & 2 & 50 & 0 & 0 \\
+A (\code{alpha=0.12} + dedup + \code{cap=2}) & 7.58 & 1 & 1 & 16 & 119 & 0 \\
+B (A + nav/brand + wiki/utility pen.) & 7.50 & \textbf{0} & \textbf{0} & 16 & 240 & 0 \\
+\textcolor{AccentTeal}{C (B + title/\code{positions.bin} phrase)} & \textbf{7.60} & \textbf{0} & \textbf{0} & \textbf{14} & \textbf{240} & \textbf{106} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Representative \code{\#1} result shifts across query categories (\code{Base a=0.35} $\rightarrow$ \code{Config~C a=0.12}).}
+\label{tab:serp-shifts}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\bfseries\raggedright\arraybackslash}p{2.95cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X r@{}}
+\toprule
+\textbf{\color{AccentNavy}Query} & \textbf{\color{AccentNavy}Baseline \#1 (\code{a=0.35})} & \textbf{\color{AccentNavy}Config~C \#1 (\code{a=0.12})} & \textbf{\color{AccentNavy}E2E} \\
+\midrule
+\code{python} & \code{github.com/topics/data-science} & \code{python.org} (Wiki \#3) & 11.6\,ms \\
+\code{apple} & \code{youtube.com/applesupport} (10/10 YT) & \code{apple.com} (\code{support/tv} \#3--4) & 10.2\,ms \\
+\code{microsoft} & \code{facebook.com/microsoft} (6/10 FB) & \code{microsoft.com} (\code{learn.} \#3) & 6.7\,ms \\
+\code{spotify} & \code{newsroom.spotify.com}* & \code{newsroom.spotify.com} (legal \#7--8) & 10.7\,ms \\
+\code{netflix} & YouTube trailer (10/10 YT, 1 host) & \code{netflix.com/title/...} (8 hosts) & 19.7\,ms \\
+\code{climate change} & \code{facebook.com/thechangeclimateproject} & \code{en.wikipedia.org} (NASA/UN \#8--10) & 112.3\,ms \\
+\code{taylor swift} & YouTube MV (10/10 YT, 1 host) & \code{capitalfm.com} (10/10 unique hosts) & 45.1\,ms \\
+\code{i have cough} & \code{thehealthy.com/respiratory/} & \code{thehealthy.com} (Allrecipes, CDC \#2--3) & 170.5\,ms \\
+\code{what is inflation} & BBC News rate article & \code{economictimes.com/definition/inflation} & 253.6\,ms \\
+\code{black holes explained} & TED paradox talk & BBC Sky at Night beginners guide & 121.9\,ms \\
+\code{theguardian.com} & \code{bsky.app/profile/theguardian.com} & \code{theguardian.com/pgp} (official \#1--5) & 34.7\,ms \\
+\bottomrule
+\end{tabularx}
+{\scriptsize\color{TextMuted}*Prior to skipping \code{nav} boost on \code{isUtility} paths, Spotify's privacy/cookies policies temporarily jumped to \#1--\#2.}
+\end{table}
+
+% ----------------------------------------------------------------------------
+% SECTION 8: FUTURE ROADMAP & TEAM PLAN
 % ----------------------------------------------------------------------------
 \section{Future Roadmap \& Actionable Team Plan}
 
-With 726k Protobuf documents in SeaweedFS and 328k ranked authorities in PostgreSQL, all upstream prerequisites for search indexing and retrieval are complete. Figure~\ref{fig:roadmap} and Table~\ref{tab:tasks} define the remaining path to the final system and evaluation.
+With crawling, extraction, PageRank, and a working \textbf{623k-doc sharded search engine} now live, remaining work focuses on crushing the \code{positions.bin} and stopword BMW tail, adding serving/cache infrastructure, running separate GPU vectorization, and executing the final benchmark.
 
 \begin{figure}[H]
 \centering
@@ -739,17 +914,17 @@ With 726k Protobuf documents in SeaweedFS and 328k ranked authorities in Postgre
   phase/.style={draw=AccentNavy,rounded corners=1.5pt,minimum height=13.5mm,text width=2.82cm,align=center,font=\scriptsize,line width=0.65pt},
   arr/.style={-{Stealth[length=2mm,width=1.5mm]},line width=0.7pt,color=AccentTeal}
 ]
-  \node[phase,fill=TintTeal] (p1) {\textbf{Phase A (Now)}\\Rules, TLDs \&\\Broader Crawl\\{\tiny Merge \code{feat/pagerank}}};
-  \node[phase,fill=TintAmber,right=4mm of p1] (p2) {\textbf{Phase B}\\Keyword \& Vector\\Worker\\{\tiny Read \code{moomle-parsed}}};
-  \node[phase,fill=TintSoft,right=4mm of p2] (p3) {\textbf{Phase C}\\Rust PyO3 Bloom\\+ Yield Filter\\{\tiny Pre-fetch scoring}};
-  \node[phase,fill=TintSoft,right=4mm of p3] (p4) {\textbf{Phase D}\\Rust LSM Index +\\SIMD-BP128 / BMW\\{\tiny $<$10\,ms sharded API}};
+  \node[phase,fill=TintTeal] (p1) {\textbf{Phase A (Done)}\\Crawl, Extract\\\& PageRank\\{\tiny 726k docs, 328k ranks}};
+  \node[phase,fill=TintTeal,right=4mm of p1] (p2) {\textbf{Phase B (Done)}\\Indexer, BMW\\\& Config~C\\{\tiny 46\,ms p50 (Python)}};
+  \node[phase,fill=TintAmber,right=4mm of p2] (p3) {\textbf{Phase C (Next)}\\Block \code{positions}\\+ API \& Cache\\{\tiny Skip TLDs, LRU}};
+  \node[phase,fill=TintSoft,right=4mm of p3] (p4) {\textbf{Phase D}\\GPU Vectors +\\Rust Kernel\\{\tiny SIMD-BP128, $<$10\,ms}};
   \node[phase,fill=white,right=4mm of p4] (p5) {\textbf{Phase E}\\Evaluation \&\\Final Paper\\{\tiny vs.\ Humkinar}};
   \draw[arr] (p1) -- (p2);
   \draw[arr] (p2) -- (p3);
   \draw[arr] (p3) -- (p4);
   \draw[arr] (p4) -- (p5);
 \end{tikzpicture}
-\caption{Sequenced execution roadmap from the current \code{feat/pagerank} state to final evaluation.}
+\caption{Updated execution roadmap as of December 30, 2026 (\code{feat/indexing}).}
 \label{fig:roadmap}
 \end{figure}
 
@@ -762,40 +937,30 @@ With 726k Protobuf documents in SeaweedFS and 328k ranked authorities in Postgre
 \toprule
 \textbf{\color{AccentNavy}Pri} & \textbf{\color{AccentNavy}Workstream} & \textbf{\color{AccentNavy}Concrete Scope} & \textbf{\color{AccentNavy}Success Metric} \\
 \midrule
-\status{AccentRust}{P0} & Commit \& Merge &
-  Commit staged PageRank tuning (\code{authorityRules.json}, \code{authorityRankScorer.py}, \code{pagerank.py}, EDA report, logs) and merge \code{feat/pagerank} into \code{master}. &
-  Clean \code{master}, passing \code{ruff} \& scorer tests \\
-\status{AccentTeal}{P1} & Rules \& TLD Cleanup &
-  Fold remaining utility keys (\code{organizations}, \code{mobile}, \code{show\_tag}, \code{photos/tags}, \code{channel/UC}, fandom utility hosts); add missing multi-part TLDs (\code{ac.jp}, \code{ne.jp}, \code{gov.my}, \code{govt.nz}, \code{edu.cn}, \code{edu.co}, \code{com.tr}) in \code{src/frontier/hostUtils.py}. &
-  $<$5\,s re-score; clean Top-10 multi-tenant lists \\
-\status{AccentTeal}{P1} & Crawl \& DB Scaling &
-  Replace \code{executemany} with \code{COPY}/\code{unnest} in \code{PostgresURLWorker}; broaden seed diversity to dilute \code{flixbus.*} ccTLD skew; scale corpus toward 2M+ pages. &
+\status{AccentRust}{P0} & Block-Indexed \code{positions.bin} &
+  Add per-block skip pointers to \code{positions.bin} (so multi-word phrase checks read KB instead of flat MB slices) and skip bare TLDs (\code{com}/\code{org}) on domain queries. &
+  \code{positions} mean 57.6 $\rightarrow$ $<$5\,ms \\
+\status{AccentTeal}{P1} & Search API \& LRU Cache &
+  Expose our 5-phase pipeline via a single-process HTTP/CLI server with an in-memory LRU cache (built last after engine basics) and clean \code{--stopword}/tail handling. &
+  $<$1\,ms cache hits; clean demo UI \\
+\status{AccentTeal}{P1} & Index Hygiene \& Incremental &
+  Move URL canonicalization (\code{youtu.be}, \code{tab}, \code{tag}, \code{useparsoid}) and utility filtering into \code{DocumentTokenizerWorker}; add \code{indexed\_at} tracking, \code{--resume}, and 32-doc \code{docstore} rebuild. &
+  Smaller shards; zero re-index waste \\
+\status{TextMuted}{P2} & GPU Vectorization Job &
+  Separate batched GPU worker reading \code{moomle-parsed} (length-bucketed FP16 batches, model-native BPE tokenizer, dedup by \code{contentHash}) + hybrid reranking. &
+  $\ge$100 docs/s; improved semantic recall \\
+\status{TextMuted}{P2} & Crawl, Rules \& DB Scaling &
+  Fold remaining utility keys and missing multi-part TLDs; upgrade \code{PostgresURLWorker} to \code{COPY}/\code{unnest}; broaden seeds to dilute \code{flixbus.*} skew toward 2M+ docs. &
   Stable flush latency at 15M+ URLs \\
-\status{TextMuted}{P2} & Keyword \& Vector Worker &
-  Build standalone worker consuming \code{moomle-parsed} to extract keywords and generate compact dense embeddings for hybrid lexical + semantic ranking. &
-  $\ge$100 pages/s sustained throughput \\
-\status{TextMuted}{P2} & Rust PyO3 Frontier &
-  Implement mmap Bloom filter + subword pre-fetch yield scorer ($\hat{Y}(u)$) with closed-loop EWMA domain politeness feedback. &
-  $<$10\,$\mu$s scoring; higher clean-text yield per 100k fetches \\
-\status{TextMuted}{P3} & Rust LSM Index \& Broker &
-  Horizontal shards with FST term dicts, SIMD-BP128 postings ordered by \code{authority\_ranks}, Block-Max WAND pruning, and parallel Query Broker + semantic reranking. &
-  $<$10\,ms median latency at 10--200 concurrent users \\
+\status{TextMuted}{P3} & Rust Kernel \& Frontier &
+  Port hot \code{fst} + SIMD-BP128 + parallel 4-shard BMW + \code{memmap2} loop to Rust (plus PyO3 Bloom/yield frontier scorer) and run final comparison vs.\ Humkinar. &
+  $<$10\,ms p50/p95 under load \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 \begin{notebox}[AccentNavy]{Conclusion}
-The engineering evidence collected across December 26--29 validates Moomle's core design: host-keyed Kafka streams and Mercator politeness drove single-node crawling past \textbf{260,000 pages/hour}; SeaweedFS and Protobuf reduced documents to \textbf{4.4\,KB median} at 168.6--196 pages/s extraction; and DuckDB + Parquet converted \textbf{81.5 million links} into a clean, noise-resistant authority graph in \textbf{3.35\,s}. With the distributed data foundation proven and populated, the team can focus entirely on hybrid indexing, semantic retrieval, and final benchmarking.
+Across five days (December 26--30), Moomle progressed from crawl scheduling experiments to a \textbf{complete, end-to-end search engine} on commodity single-node hardware: \textbf{72.6 avg pages/s} crawling (261k/hr), \textbf{726,483} compact \code{.pb.zst} documents (4.4\,KB median), \textbf{328,169} AuthorityRank nodes converged in \textbf{3.35\,s}, and \textbf{623,452 indexed documents} across 4 authority-sorted shards (\textbf{3.39\,GB}) serving \textbf{46.0\,ms median full end-to-end} ranked results with \textbf{0.1\,ms} term lookup, \textbf{94.7\%} BMW pruning, and \textbf{7.60/10} host diversity. With the entire data and lexical foundation proven, the team can focus directly on block-indexed positions, GPU semantic vectors, serving APIs, and the Rust performance kernel.
 \end{notebox}
-
-\vspace{4pt}
-\begin{center}
-{\scriptsize\color{TextMuted}\textit{Source records:}
-\code{docs/logs/2026-12-26.md} \textperiodcentered\
-\code{docs/logs/2026-12-27.md} \textperiodcentered\
-\code{docs/logs/2026-12-29.md} \textperiodcentered\
-\code{docs/findings/2026-12-29-web-graph-eda.md} \textperiodcentered\
-\code{logs/pagerank.log}}
-\end{center}
 
 \end{document}
