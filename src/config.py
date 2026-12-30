@@ -154,7 +154,7 @@ INDEX_TOKENIZE_BATCH_SIZE = 16
 # Documents buffered per immutable LSM segment before flushing to disk.
 INDEX_SEGMENT_DOCS = 5_000
 # Number of horizontal output shards created by SegmentMerger (docId % shardCount).
-INDEX_SHARD_COUNT = 4
+INDEX_SHARD_COUNT = 12
 # Local directory holding intermediate flushed LSM segments.
 INDEX_SEGMENTS_DIR = "data/index/segments"
 # Local directory holding final merged serving shards (shard_0..shard_N).
@@ -171,6 +171,8 @@ SEARCH_PR_ALPHA = 0.12
 SEARCH_HOST_CAP = 2
 # Sparse term-index anchor stride (1 anchor stored in terms.idx every N terms in terms.bin).
 TERM_INDEX_STRIDE = 32
+# Persistent worker processes used by ShardSearcher for parallel multi-shard scatter-gather.
+SEARCH_WORKERS = 6
 
 # --- Logging ---
 # Directory where buffered log files are written.
