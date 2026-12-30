@@ -12,7 +12,7 @@ from obstore.store import S3Store
 
 import src.config as config
 
-from ..db import SCAN_PROCESSED_RAW_PAGES_SQL
+from ..db import SCAN_PROCESSED_RAW_PAGES_SQL, SCAN_UNINDEXED_RAW_PAGES_SQL
 from ..models import ExtractedPage
 from ..storage import decompressExtractedPage, parsedDocKey
 from .objectStorage import buildS3Store
@@ -121,8 +121,14 @@ class ParsedPageReaderWorker(Worker):
         batchSize: int = 5_000,
         stopEvent: asyncio.Event | None = None,
         pollOnFull: bool = False,
+        onlyUnindexed: bool = False,
     ) -> int:
-        """Keyset-scan processed raw_pages rows and enqueue their moomle-parsed object keys."""
+        """Keyset-scan processed (or unindexed) raw_pages rows and enqueue their S3 keys."""
+        sql = (
+            SCAN_UNINDEXED_RAW_PAGES_SQL
+            if onlyUnindexed
+            else SCAN_PROCESSED_RAW_PAGES_SQL
+        )
         lastHash: bytes | None = None
         enqueued = 0
         while (stopEvent is None or not stopEvent.is_set()) and (
@@ -130,7 +136,7 @@ class ParsedPageReaderWorker(Worker):
         ):
             take = batchSize if limit is None else min(batchSize, limit - enqueued)
             async with pool.acquire() as conn:
-                rows = await conn.fetch(SCAN_PROCESSED_RAW_PAGES_SQL, lastHash, take)
+                rows = await conn.fetch(sql, lastHash, take)
             if not rows:
                 break
             for row in rows:

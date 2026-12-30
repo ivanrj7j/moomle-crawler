@@ -15,7 +15,7 @@ from .worker import Worker
 if TYPE_CHECKING:
     from ..context import Context
 
-StatusMode = Literal["crawled", "extracted", "url_extracted"]
+StatusMode = Literal["crawled", "extracted", "url_extracted", "indexed"]
 
 _MARK_CRAWLED_SQL = """
     UPDATE urls
@@ -33,6 +33,12 @@ _MARK_EXTRACTED_SQL = """
 _MARK_URL_EXTRACTED_SQL = """
     UPDATE urls
     SET status = 'extracted'
+    WHERE url_hash = ANY($1::bytea[])
+"""
+
+_MARK_INDEXED_SQL = """
+    UPDATE raw_pages
+    SET indexed_at = now()
     WHERE url_hash = ANY($1::bytea[])
 """
 
@@ -73,9 +79,18 @@ def _modeDefaults(
             "urls-extracted",
             False,
         )
+    if mode == "indexed":
+        return (
+            _MARK_INDEXED_SQL,
+            config.RAW_PAGE_META_BATCH_SIZE,
+            config.RAW_PAGE_META_FLUSH_INTERVAL,
+            "indexed",
+            "indexed-status",
+            False,
+        )
     raise ValueError(
         f"Invalid PostgresStatusWorker mode {mode!r}; "
-        "expected 'crawled', 'extracted', or 'url_extracted'"
+        "expected 'crawled', 'extracted', 'url_extracted', or 'indexed'"
     )
 
 
@@ -150,6 +165,18 @@ class PostgresStatusWorker(Worker):
         digest = bytes.fromhex(urlHash) if isinstance(urlHash, str) else urlHash
         if digest:
             await self.inQueue.put(digest)
+
+    async def markIndexed(self, urlHash: bytes | str) -> None:
+        """Enqueue a flushed or skipped raw-page url_hash to set indexed_at = now()."""
+        digest = bytes.fromhex(urlHash) if isinstance(urlHash, str) else urlHash
+        if digest:
+            await self.inQueue.put(digest)
+
+    async def markIndexedBatch(self, urlHashes: list[bytes]) -> None:
+        """Enqueue a batch of flushed raw-page url_hash digests to set indexed_at = now()."""
+        for digest in urlHashes:
+            if digest:
+                await self.inQueue.put(digest)
 
     async def markHash(self, urlHash: bytes) -> None:
         """Enqueue a pre-hashed 16-byte url_hash digest for batch status update."""

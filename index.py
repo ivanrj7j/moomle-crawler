@@ -9,7 +9,12 @@ import asyncpg
 
 import src.config as config
 from src.context import Context
-from src.db import COUNT_PROCESSED_RAW_PAGES_SQL
+from src.db import (
+    COUNT_PROCESSED_RAW_PAGES_SQL,
+    COUNT_UNINDEXED_RAW_PAGES_SQL,
+    RESET_INDEXED_AT_SQL,
+    ensureIndexProgressSchema,
+)
 from src.indexing import SegmentMerger
 from src.logger import Logger
 from src.monitors import ResourceMonitor
@@ -17,6 +22,7 @@ from src.runtime import drainQueueNowait, installSigintHandler, relayQueue
 from src.workers import (
     DocumentTokenizerWorker,
     ParsedPageReaderWorker,
+    PostgresStatusWorker,
     SegmentWriterWorker,
 )
 
@@ -104,6 +110,7 @@ async def runIndexing(
     includePositions: bool = True,
     skipBuild: bool = False,
     skipMerge: bool = False,
+    reset: bool = False,
 ) -> None:
     """Build immutable LSM segments from moomle-parsed and merge into authority-sorted shards."""
     stopEvent = asyncio.Event()
@@ -136,30 +143,41 @@ async def runIndexing(
             pool = await asyncpg.create_pool(
                 dsn=config.DATABASE_URL, min_size=1, max_size=3
             )
-            if segPath.exists():
-                shutil.rmtree(segPath)
+            await ensureIndexProgressSchema(pool)
+            if reset:
+                if segPath.exists():
+                    shutil.rmtree(segPath)
+                async with pool.acquire() as conn:
+                    await conn.execute(RESET_INDEXED_AT_SQL)
             segPath.mkdir(parents=True, exist_ok=True)
 
             async with pool.acquire() as conn:
                 processedCount = int(await conn.fetchval(COUNT_PROCESSED_RAW_PAGES_SQL))
+                unindexedCount = int(await conn.fetchval(COUNT_UNINDEXED_RAW_PAGES_SQL))
                 rankRows = await conn.fetch(
                     "SELECT authority_key, rank_score FROM authority_ranks"
                 )
+            alreadyIndexed = max(0, processedCount - unindexedCount)
             authorityRanks = {
                 r["authority_key"]: float(r["rank_score"]) for r in rankRows
             }
             totalTarget = (
-                min(limit, processedCount) if limit is not None else processedCount
+                min(limit, unindexedCount) if limit is not None else unindexedCount
             )
 
             startMsg = (
-                f"Index build starting (target={totalTarget:,}, procs={processes}, "
-                f"fetchConc={fetchConcurrency}, segmentDocs={segmentDocs:,}, "
-                f"positions={includePositions}, ranks={len(authorityRanks):,})"
+                f"Index build starting (remaining={unindexedCount:,}, alreadyIndexed={alreadyIndexed:,}, "
+                f"target={totalTarget:,}, procs={processes}, fetchConc={fetchConcurrency}, "
+                f"segmentDocs={segmentDocs:,}, positions={includePositions}, "
+                f"ranks={len(authorityRanks):,}, reset={reset})"
             )
             print(startMsg)
             await logger.log(startMsg, source="index")
 
+            indexedStatusWorker = PostgresStatusWorker(
+                mode="indexed",
+                pool=pool,
+            )
             reader = ParsedPageReaderWorker(
                 concurrency=fetchConcurrency,
                 rawOnly=True,
@@ -167,11 +185,14 @@ async def runIndexing(
             tokenizer = DocumentTokenizerWorker(
                 authorityRanks=authorityRanks,
                 processes=processes,
+                onSkipped=indexedStatusWorker.markIndexed,
             )
             writer = SegmentWriterWorker(
                 outputDir=segPath,
                 segmentDocs=segmentDocs,
                 includePositions=includePositions,
+                resume=not reset,
+                onSegmentFlushed=indexedStatusWorker.markIndexedBatch,
             )
             resourceMonitor = ResourceMonitor(
                 context=context,
@@ -179,10 +200,12 @@ async def runIndexing(
                     "reader": reader,
                     "tokenizer": tokenizer,
                     "segmentWriter": writer,
+                    "indexedStatus": indexedStatusWorker,
                 },
             )
 
             await resourceMonitor.start()
+            await indexedStatusWorker.start(context)
             await reader.start(context)
             await tokenizer.start(context)
             await writer.start(context)
@@ -207,6 +230,7 @@ async def runIndexing(
                         limit=limit,
                         stopEvent=stopEvent,
                         pollOnFull=True,
+                        onlyUnindexed=True,
                     )
                 )
                 stopWaitTask = asyncio.create_task(stopEvent.wait())
@@ -219,7 +243,6 @@ async def runIndexing(
                     if not feedTask.done():
                         feedTask.cancel()
                         await asyncio.gather(feedTask, return_exceptions=True)
-                    enqueued = 0
                     # Drop unstarted work immediately so shutdown completes in seconds.
                     _drainQueueNowait(reader.inQueue)
                     _drainQueueNowait(reader.outQueue)
@@ -228,7 +251,7 @@ async def runIndexing(
                 else:
                     stopWaitTask.cancel()
                     await asyncio.gather(stopWaitTask, return_exceptions=True)
-                    enqueued = await feedTask
+                    await feedTask
                     interrupted = stopEvent.is_set()
 
                 if not interrupted:
@@ -254,6 +277,9 @@ async def runIndexing(
                 await tokenizer.stop(force=forceStop)
                 if not forceStop:
                     await writer.stop()
+                else:
+                    _drainQueueNowait(indexedStatusWorker.inQueue)
+                await indexedStatusWorker.stop()
                 await resourceMonitor.stop()
 
             wst = writer.stats()
@@ -261,7 +287,8 @@ async def runIndexing(
             buildLine = (
                 f"Segments built: {wst['docsIndexed']:,}/{tst['processed']:,} docs in {buildElapsed:.2f}s "
                 f"({tst['processed'] / buildElapsed if buildElapsed > 0 else 0.0:.1f} docs/s) | "
-                f"segs={wst['segmentsWritten']} | dup={wst['skippedDuplicates']:,} "
+                f"segs={wst['segmentsWritten']} | marked={indexedStatusWorker.completed:,} | "
+                f"dup={wst['skippedDuplicates']:,} "
                 f"noindex={tst['skippedNoindex']:,} thin={tst['skippedThin']:,} "
                 f"shell={tst['skippedShell']:,} | "
                 f"miss={reader.notFound} err={reader.errors + tokenizer.errors + writer.errors}"
@@ -269,16 +296,20 @@ async def runIndexing(
             print(buildLine)
             await logger.log(buildLine, source="index")
 
+            hasSegments = any(
+                p.is_dir() and (p / "manifest.json").is_file()
+                for p in segPath.iterdir()
+            )
             if interrupted:
                 warnMsg = (
-                    "Interrupted during segment build — skipping shard merge so "
-                    "partial segments do not overwrite final shards."
+                    "Interrupted during segment build — progress saved to Postgres and "
+                    "existing segments kept; skipping shard merge. Re-run index.py to resume."
                 )
                 print(warnMsg)
                 await logger.log(warnMsg, level="WARNING", source="index")
                 return
-            if enqueued == 0 or wst["segmentsWritten"] == 0:
-                emptyMsg = "No segments written — skipping shard merge."
+            if not hasSegments:
+                emptyMsg = "No segments available — skipping shard merge."
                 print(emptyMsg)
                 await logger.log(emptyMsg, level="WARNING", source="index")
                 return
@@ -382,6 +413,11 @@ def main() -> None:
         action="store_true",
         help="Build intermediate LSM segments without running SegmentMerger",
     )
+    cli.add_argument(
+        "--reset",
+        action="store_true",
+        help="Clear existing segments and reset raw_pages.indexed_at for a fresh full rebuild",
+    )
     args = cli.parse_args()
     if args.limit is not None and args.limit <= 0:
         cli.error("--limit must be a positive integer")
@@ -405,6 +441,7 @@ def main() -> None:
             includePositions=not args.no_positions,
             skipBuild=args.skip_build,
             skipMerge=args.skip_merge,
+            reset=args.reset,
         )
     )
 

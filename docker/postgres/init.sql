@@ -26,12 +26,17 @@ CREATE TABLE IF NOT EXISTS raw_pages (
                      CHECK (status IN ('stored', 'queued', 'processed', 'failed')),
     fetched_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     queued_at    TIMESTAMPTZ,
-    processed_at TIMESTAMPTZ
+    processed_at TIMESTAMPTZ,
+    indexed_at   TIMESTAMPTZ
 );
 
 CREATE INDEX IF NOT EXISTS idx_raw_pages_stored_dispatch
     ON raw_pages (fetched_at)
     WHERE status = 'stored';
+
+CREATE INDEX IF NOT EXISTS idx_raw_pages_unindexed
+    ON raw_pages (url_hash)
+    WHERE status = 'processed' AND indexed_at IS NULL;
 
 -- Computed AuthorityRank/PageRank scores synced from DuckDB batch runs.
 CREATE TABLE IF NOT EXISTS authority_ranks (

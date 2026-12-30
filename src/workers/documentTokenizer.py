@@ -4,6 +4,7 @@ import asyncio
 import multiprocessing as mp
 import re
 import signal
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -114,6 +115,18 @@ def _decodeFilterTokenize(
     )
 
 
+def urlHashFromBlobKey(blobKey: str) -> bytes | None:
+    """Extract the 16-byte url_hash digest from a parsed-doc object key ('docs/<hex>.pb.zst')."""
+    if not blobKey.startswith("docs/") or not blobKey.endswith(".pb.zst"):
+        return None
+    hexPart = blobKey[5:-7]
+    try:
+        digest = bytes.fromhex(hexPart)
+    except ValueError:
+        return None
+    return digest if len(digest) == 16 else None
+
+
 class DocumentTokenizerWorker(Worker):
     """Decodes, filters, and tokenizes raw .pb.zst pages in a ProcessPoolExecutor."""
 
@@ -126,6 +139,7 @@ class DocumentTokenizerWorker(Worker):
         enableStemming: bool = True,
         dropStopwords: bool = False,
         minWordCount: int = 10,
+        onSkipped: Callable[[bytes], Awaitable[None]] | None = None,
     ):
         """Initialize multiprocessing tokenizer pool with optional preloaded authority_ranks."""
         activeConc = concurrency if concurrency is not None else max(2, processes * 2)
@@ -136,6 +150,7 @@ class DocumentTokenizerWorker(Worker):
         self._enableStemming = enableStemming
         self._dropStopwords = dropStopwords
         self._minWordCount = minWordCount
+        self._onSkipped = onSkipped
 
         self.inQueue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue(
             maxsize=bufferSize
@@ -240,14 +255,19 @@ class DocumentTokenizerWorker(Worker):
                 if status == "ok" and doc is not None:
                     self.tokenized += 1
                     await self.outQueue.put(doc)
-                elif status == "noindex":
-                    self.skippedNoindex += 1
-                elif status == "thin":
-                    self.skippedThin += 1
-                elif status == "shell":
-                    self.skippedShell += 1
                 else:
-                    self.skippedEmpty += 1
+                    if status == "noindex":
+                        self.skippedNoindex += 1
+                    elif status == "thin":
+                        self.skippedThin += 1
+                    elif status == "shell":
+                        self.skippedShell += 1
+                    else:
+                        self.skippedEmpty += 1
+                    if self._onSkipped is not None:
+                        digest = urlHashFromBlobKey(key)
+                        if digest is not None:
+                            await self._onSkipped(digest)
             except Exception as error:
                 hadError = True
                 self.errors += 1
