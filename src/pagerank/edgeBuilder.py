@@ -40,6 +40,7 @@ class EdgeBuilder:
         shardPrefix: str = "edges",
         rules: AuthorityRules | None = None,
         rulesPath: str | Path = DEFAULT_RULES_PATH,
+        resume: bool = True,
     ):
         """Initialize the edge aggregator and Parquet shard output settings."""
         if flushEdgeThreshold <= 0:
@@ -49,18 +50,48 @@ class EdgeBuilder:
         self._includeSelfLoops = includeSelfLoops
         self._compression = compression
         self._shardPrefix = shardPrefix
+        self._resume = resume
         self._rules = rules if rules is not None else loadAuthorityRules(rulesPath)
 
         # Aggregate (srcKey, dstKey) -> [linkCount, nofollowCount] inside each shard.
         self._counts: dict[tuple[str, str], list[int]] = {}
         self._writtenShards: list[Path] = []
         self._authorityCache: dict[str, str] = {}
+        self._pendingUrlHashes: list[bytes] = []
+        self._flushedUrlHashes: list[bytes] = []
+        self._nextShardIndex = self._scanNextShardIndex() if resume else 0
 
         self.pagesProcessed = 0
         self.linksSeen = 0
         self.edgesWritten = 0
         self.skippedSelf = 0
         self.skippedEmpty = 0
+
+    def _scanNextShardIndex(self) -> int:
+        """Scan existing Parquet edge shards so resumed runs never overwrite prior shards."""
+        prefix = f"{self._shardPrefix}_"
+        maxIdx = -1
+        if not self._outputDir.is_dir():
+            return 0
+        for entry in self._outputDir.iterdir():
+            if (
+                not entry.is_file()
+                or not entry.name.startswith(prefix)
+                or entry.suffix != ".parquet"
+            ):
+                continue
+            stemSuffix = entry.stem[len(prefix) :]
+            if stemSuffix.isdigit():
+                maxIdx = max(maxIdx, int(stemSuffix))
+        return maxIdx + 1
+
+    def takeFlushedHashes(self) -> list[bytes]:
+        """Pop all url_hash digests from shards that have safely flushed to disk."""
+        if not self._flushedUrlHashes:
+            return []
+        hashes = self._flushedUrlHashes
+        self._flushedUrlHashes = []
+        return hashes
 
     @property
     def outputDir(self) -> Path:
@@ -123,6 +154,8 @@ class EdgeBuilder:
     def addPage(self, page: ExtractedPage) -> int:
         """Extract all outbound edges from an ExtractedPage and auto-flush when threshold is met."""
         self.pagesProcessed += 1
+        if page.urlHash:
+            self._pendingUrlHashes.append(bytes(page.urlHash))
         srcKey = authorityKey(page.url, rules=self._rules)
         if not srcKey:
             return 0
@@ -142,7 +175,7 @@ class EdgeBuilder:
             return None
 
         self._outputDir.mkdir(parents=True, exist_ok=True)
-        shardIdx = len(self._writtenShards)
+        shardIdx = self._nextShardIndex
         shardPath = self._outputDir / f"{self._shardPrefix}_{shardIdx:05d}.parquet"
 
         srcKeys: list[str] = []
@@ -166,14 +199,21 @@ class EdgeBuilder:
         )
         pq.write_table(table, shardPath, compression=self._compression)
 
+        self._nextShardIndex += 1
         self.edgesWritten += len(self._counts)
         self._counts.clear()
         self._writtenShards.append(shardPath)
+        if self._pendingUrlHashes:
+            self._flushedUrlHashes.extend(self._pendingUrlHashes)
+            self._pendingUrlHashes.clear()
         return shardPath
 
     def close(self) -> list[Path]:
-        """Flush any remaining edges and return all Parquet shard paths written by this builder."""
+        """Flush any remaining edges and release any remaining pending hashes."""
         self.flush()
+        if self._pendingUrlHashes:
+            self._flushedUrlHashes.extend(self._pendingUrlHashes)
+            self._pendingUrlHashes.clear()
         return list(self._writtenShards)
 
     def stats(self) -> dict[str, int]:

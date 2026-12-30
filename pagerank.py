@@ -9,12 +9,21 @@ import asyncpg
 
 import src.config as config
 from src.context import Context
-from src.db import COUNT_PROCESSED_RAW_PAGES_SQL
+from src.db import (
+    COUNT_PROCESSED_RAW_PAGES_SQL,
+    COUNT_UNRANKED_RAW_PAGES_SQL,
+    RESET_PAGERANK_AT_SQL,
+    ensurePageRankProgressSchema,
+)
 from src.logger import Logger
 from src.monitors import ResourceMonitor
 from src.pagerank import AuthorityRankScorer
 from src.runtime import installSigintHandler, relayQueue
-from src.workers import EdgeWriterWorker, ParsedPageReaderWorker
+from src.workers import (
+    EdgeWriterWorker,
+    ParsedPageReaderWorker,
+    PostgresStatusWorker,
+)
 
 reportInterval = 2.0
 
@@ -84,6 +93,7 @@ async def runPageRank(
     skipBuild: bool = False,
     syncDb: bool = True,
     replaceStale: bool = False,
+    reset: bool = False,
 ) -> None:
     """Build authority edges from moomle-parsed, compute AuthorityRank in DuckDB, and sync to Postgres."""
     stopEvent = asyncio.Event()
@@ -109,32 +119,50 @@ async def runPageRank(
         )
 
         if not skipBuild:
+            await ensurePageRankProgressSchema(pool)
+            if reset:
+                async with pool.acquire() as conn:
+                    await conn.execute(RESET_PAGERANK_AT_SQL)
             async with pool.acquire() as conn:
                 processedCount = int(await conn.fetchval(COUNT_PROCESSED_RAW_PAGES_SQL))
-            if edgesPath.exists():
+                unrankedCount = int(await conn.fetchval(COUNT_UNRANKED_RAW_PAGES_SQL))
+            if reset and edgesPath.exists():
                 shutil.rmtree(edgesPath)
             edgesPath.mkdir(parents=True, exist_ok=True)
+            alreadyRanked = max(0, processedCount - unrankedCount)
             totalTarget = (
-                min(limit, processedCount) if limit is not None else processedCount
+                min(limit, unrankedCount) if limit is not None else unrankedCount
             )
             startMsg = (
-                f"Edge build starting (target={totalTarget:,}, fetchConc={fetchConcurrency}, "
-                f"flushEdges={flushEdgeThreshold:,}, edgesDir='{edgesPath}')"
+                f"Edge build starting (remaining={unrankedCount:,}, alreadyRanked={alreadyRanked:,}, "
+                f"target={totalTarget:,}, fetchConc={fetchConcurrency}, "
+                f"flushEdges={flushEdgeThreshold:,}, edgesDir='{edgesPath}', reset={reset})"
             )
             print(startMsg)
             await logger.log(startMsg, source="pagerank")
 
+            pageRankStatusWorker = PostgresStatusWorker(
+                mode="pagerank",
+                pool=pool,
+            )
             reader = ParsedPageReaderWorker(concurrency=fetchConcurrency)
             writer = EdgeWriterWorker(
                 outputDir=edgesPath,
                 flushEdgeThreshold=flushEdgeThreshold,
+                resume=not reset,
+                onShardFlushed=pageRankStatusWorker.markPageRankedBatch,
             )
             resourceMonitor = ResourceMonitor(
                 context=context,
-                workers={"reader": reader, "edgeWriter": writer},
+                workers={
+                    "reader": reader,
+                    "edgeWriter": writer,
+                    "pageRankStatus": pageRankStatusWorker,
+                },
             )
 
             await resourceMonitor.start()
+            await pageRankStatusWorker.start(context)
             await reader.start(context)
             await writer.start(context)
 
@@ -145,11 +173,16 @@ async def runPageRank(
             feedTask: asyncio.Task | None = None
 
             try:
-                # Keyset-scan raw_pages while stopping promptly on Ctrl+C.
+                # Keyset-scan unranked processed raw_pages while stopping promptly on Ctrl+C.
                 feedTask = asyncio.create_task(
-                    reader.feedFromPostgres(pool, limit=limit, stopEvent=stopEvent)
+                    reader.feedFromPostgres(
+                        pool,
+                        limit=limit,
+                        stopEvent=stopEvent,
+                        onlyUnranked=True,
+                    )
                 )
-                enqueued = await feedTask
+                await feedTask
                 interrupted = stopEvent.is_set()
 
                 await reader.flushPending()
@@ -166,6 +199,7 @@ async def runPageRank(
                 await asyncio.gather(relayTask, return_exceptions=True)
                 await reader.stop()
                 await writer.stop()
+                await pageRankStatusWorker.stop()
                 await resourceMonitor.stop()
 
             st = writer.stats()
@@ -173,22 +207,27 @@ async def runPageRank(
                 f"Edges built: {st['pagesProcessed']:,} pages in {buildElapsed:.2f}s "
                 f"({st['pagesProcessed'] / buildElapsed if buildElapsed > 0 else 0.0:.1f} pages/s) | "
                 f"links={st['linksSeen']:,} | edges={st['edgesWritten']:,} | "
-                f"shards={st['shardsWritten']} | skippedSelf={st['skippedSelf']:,} | "
+                f"shards={st['shardsWritten']} | marked={pageRankStatusWorker.completed:,} | "
+                f"skippedSelf={st['skippedSelf']:,} | "
                 f"miss={reader.notFound} err={reader.errors + writer.errors}"
             )
             print(buildLine)
             await logger.log(buildLine, source="pagerank")
 
+            hasEdgeShards = any(edgesPath.glob("*.parquet"))
             if interrupted:
                 warnMsg = (
-                    "Interrupted during edge build — skipping scoring/sync so "
-                    "partial shards do not overwrite authority_ranks."
+                    "Interrupted during edge build — progress saved to Postgres and "
+                    "existing Parquet shards kept; skipping scoring/sync. "
+                    "Re-run pagerank.py to resume."
                 )
                 print(warnMsg)
                 await logger.log(warnMsg, level="WARNING", source="pagerank")
                 return
-            if enqueued == 0 or st["shardsWritten"] == 0:
-                emptyMsg = "No edges written — skipping scoring and Postgres sync."
+            if not hasEdgeShards:
+                emptyMsg = (
+                    "No edge shards available — skipping scoring and Postgres sync."
+                )
                 print(emptyMsg)
                 await logger.log(emptyMsg, level="WARNING", source="pagerank")
                 return
@@ -343,6 +382,11 @@ def main() -> None:
         action="store_true",
         help="Truncate authority_ranks inside the sync transaction before upserting",
     )
+    cli.add_argument(
+        "--reset",
+        action="store_true",
+        help="Clear existing edge shards and reset raw_pages.pagerank_at for a fresh full rebuild",
+    )
     args = cli.parse_args()
     if args.limit is not None and args.limit <= 0:
         cli.error("--limit must be a positive integer")
@@ -368,6 +412,7 @@ def main() -> None:
             skipBuild=args.skip_build,
             syncDb=not args.no_sync,
             replaceStale=args.replace_stale,
+            reset=args.reset,
         )
     )
 

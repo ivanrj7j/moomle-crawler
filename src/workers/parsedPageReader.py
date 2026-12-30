@@ -12,7 +12,11 @@ from obstore.store import S3Store
 
 import src.config as config
 
-from ..db import SCAN_PROCESSED_RAW_PAGES_SQL, SCAN_UNINDEXED_RAW_PAGES_SQL
+from ..db import (
+    SCAN_PROCESSED_RAW_PAGES_SQL,
+    SCAN_UNINDEXED_RAW_PAGES_SQL,
+    SCAN_UNRANKED_RAW_PAGES_SQL,
+)
 from ..models import ExtractedPage
 from ..storage import decompressExtractedPage, parsedDocKey
 from .objectStorage import buildS3Store
@@ -122,13 +126,15 @@ class ParsedPageReaderWorker(Worker):
         stopEvent: asyncio.Event | None = None,
         pollOnFull: bool = False,
         onlyUnindexed: bool = False,
+        onlyUnranked: bool = False,
     ) -> int:
-        """Keyset-scan processed (or unindexed) raw_pages rows and enqueue their S3 keys."""
-        sql = (
-            SCAN_UNINDEXED_RAW_PAGES_SQL
-            if onlyUnindexed
-            else SCAN_PROCESSED_RAW_PAGES_SQL
-        )
+        """Keyset-scan processed (or unindexed/unranked) raw_pages rows and enqueue their S3 keys."""
+        if onlyUnindexed:
+            sql = SCAN_UNINDEXED_RAW_PAGES_SQL
+        elif onlyUnranked:
+            sql = SCAN_UNRANKED_RAW_PAGES_SQL
+        else:
+            sql = SCAN_PROCESSED_RAW_PAGES_SQL
         lastHash: bytes | None = None
         enqueued = 0
         while (stopEvent is None or not stopEvent.is_set()) and (

@@ -340,6 +340,7 @@ class TestAsyncLifecycleBugs(unittest.IsolatedAsyncioTestCase):
             sentinel.write_bytes(b"keep-me")
 
             conn = MagicMock()
+            conn.execute = AsyncMock()
             conn.fetchval = AsyncMock(side_effect=RuntimeError("db error"))
             fakePool = _FakePool(conn)
 
@@ -352,6 +353,7 @@ class TestAsyncLifecycleBugs(unittest.IsolatedAsyncioTestCase):
                         ranksPath=str(Path(tmp) / "ranks.parquet"),
                         skipBuild=False,
                         syncDb=False,
+                        reset=True,
                     )
 
             self.assertTrue(sentinel.exists())

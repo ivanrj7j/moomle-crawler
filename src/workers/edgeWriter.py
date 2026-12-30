@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,9 +27,12 @@ class EdgeWriterWorker(Worker):
         compression: str = "zstd",
         shardPrefix: str = "edges",
         rules: AuthorityRules | None = None,
+        resume: bool = True,
+        onShardFlushed: Callable[[list[bytes]], Awaitable[None]] | None = None,
     ):
         """Initialize the single-writer EdgeBuilder worker (thread-safe sequential aggregation)."""
         super().__init__(concurrency=1)
+        self._onShardFlushed = onShardFlushed
         self._builder = EdgeBuilder(
             outputDir=outputDir,
             flushEdgeThreshold=flushEdgeThreshold,
@@ -36,6 +40,7 @@ class EdgeWriterWorker(Worker):
             compression=compression,
             shardPrefix=shardPrefix,
             rules=rules,
+            resume=resume,
         )
         self.inQueue: asyncio.Queue[ExtractedPage] = asyncio.Queue(maxsize=bufferSize)
         self.writtenShards: list[Path] = []
@@ -56,6 +61,9 @@ class EdgeWriterWorker(Worker):
             await super().stop()
         finally:
             self.writtenShards = await asyncio.to_thread(self._builder.close)
+            flushedHashes = self._builder.takeFlushedHashes()
+            if flushedHashes and self._onShardFlushed is not None:
+                await self._onShardFlushed(flushedHashes)
             st = self._builder.stats()
             await self._log(
                 f"Edge writer stopped (pages={st['pagesProcessed']:,}, "
@@ -84,6 +92,9 @@ class EdgeWriterWorker(Worker):
             hadError = False
             try:
                 await asyncio.to_thread(self._builder.addPage, page)
+                flushedHashes = self._builder.takeFlushedHashes()
+                if flushedHashes and self._onShardFlushed is not None:
+                    await self._onShardFlushed(flushedHashes)
             except Exception as error:
                 hadError = True
                 self.errors += 1

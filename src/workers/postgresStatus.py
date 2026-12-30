@@ -15,7 +15,7 @@ from .worker import Worker
 if TYPE_CHECKING:
     from ..context import Context
 
-StatusMode = Literal["crawled", "extracted", "url_extracted", "indexed"]
+StatusMode = Literal["crawled", "extracted", "url_extracted", "indexed", "pagerank"]
 
 _MARK_CRAWLED_SQL = """
     UPDATE urls
@@ -39,6 +39,12 @@ _MARK_URL_EXTRACTED_SQL = """
 _MARK_INDEXED_SQL = """
     UPDATE raw_pages
     SET indexed_at = now()
+    WHERE url_hash = ANY($1::bytea[])
+"""
+
+_MARK_PAGERANKED_SQL = """
+    UPDATE raw_pages
+    SET pagerank_at = now()
     WHERE url_hash = ANY($1::bytea[])
 """
 
@@ -88,9 +94,18 @@ def _modeDefaults(
             "indexed-status",
             False,
         )
+    if mode == "pagerank":
+        return (
+            _MARK_PAGERANKED_SQL,
+            config.RAW_PAGE_META_BATCH_SIZE,
+            config.RAW_PAGE_META_FLUSH_INTERVAL,
+            "pageranked",
+            "pagerank-status",
+            False,
+        )
     raise ValueError(
         f"Invalid PostgresStatusWorker mode {mode!r}; "
-        "expected 'crawled', 'extracted', 'url_extracted', or 'indexed'"
+        "expected 'crawled', 'extracted', 'url_extracted', 'indexed', or 'pagerank'"
     )
 
 
@@ -174,6 +189,12 @@ class PostgresStatusWorker(Worker):
 
     async def markIndexedBatch(self, urlHashes: list[bytes]) -> None:
         """Enqueue a batch of flushed raw-page url_hash digests to set indexed_at = now()."""
+        for digest in urlHashes:
+            if digest:
+                await self.inQueue.put(digest)
+
+    async def markPageRankedBatch(self, urlHashes: list[bytes]) -> None:
+        """Enqueue a batch of flushed raw-page url_hash digests to set pagerank_at = now()."""
         for digest in urlHashes:
             if digest:
                 await self.inQueue.put(digest)
