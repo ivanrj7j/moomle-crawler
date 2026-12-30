@@ -168,6 +168,8 @@ SEARCH_RESULTS_LIMIT = 10
 SEARCH_PR_ALPHA = 0.12
 # Maximum number of results allowed from a single site on page 1 (target domain gets +1 on domain queries).
 SEARCH_HOST_CAP = 2
+# Sparse term-index anchor stride (1 anchor stored in terms.idx every N terms in terms.bin).
+TERM_INDEX_STRIDE = 32
 
 # --- Logging ---
 # Directory where buffered log files are written.

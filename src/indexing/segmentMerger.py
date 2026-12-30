@@ -24,6 +24,7 @@ from .segmentIO import (
     writeDocStore,
     writeTermEntry,
 )
+from .termIndex import buildShardTermIndex
 
 _F16_STRUCT = struct.Struct("<e")
 _F16_MAX = 65500.0
@@ -493,12 +494,15 @@ class SegmentMerger:
             (sDir / "manifest.json").write_text(
                 json.dumps(sManifest, indent=2), encoding="utf-8"
             )
+            termIdxStats = buildShardTermIndex(sDir)
             shardSummaries.append(
                 {
                     "shardId": sId,
                     "path": str(sDir),
                     "docCount": sDocCount,
                     "termCount": shardTermCounts[sId],
+                    "termIndexAnchors": termIdxStats["anchorCount"],
+                    "termIndexBytes": termIdxStats["indexBytes"],
                     "postingsMb": round(postOffsets[sId] / (1024 * 1024), 2),
                     "positionsMb": round(posOffsets[sId] / (1024 * 1024), 2),
                 }

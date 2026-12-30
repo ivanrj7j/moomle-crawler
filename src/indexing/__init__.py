@@ -28,5 +28,6 @@ from .segmentIO import (
 )
 from .segmentMerger import SegmentMerger
 from .shardSearcher import SearchCandidate, ShardSearcher, formatFieldMask
+from .termIndex import TERM_INDEX_FILENAME, TermIndex, buildShardTermIndex
 from .tokenizer import Tokenizer
 from .urlRules import canonicalUrl, isDomainQuery, siteKey

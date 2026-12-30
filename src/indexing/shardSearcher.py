@@ -22,6 +22,7 @@ from .segmentIO import (
     TermBinEntry,
     readSegmentManifest,
 )
+from .termIndex import TERM_INDEX_FILENAME, TermIndex
 
 _TERM_LEN_UNPACK = struct.Struct("<H").unpack_from
 _TERM_FIXED_SIZE = _TERM_FIXED_STRUCT.size
@@ -143,6 +144,10 @@ class ShardSearcher:
             for d in self._shardDirs
         ]
         self._docStoreFiles = [(d / "docstore.bin").open("rb") for d in self._shardDirs]
+        self._termIndices: list[TermIndex | None] = [
+            TermIndex(d) if (d / TERM_INDEX_FILENAME).is_file() else None
+            for d in self._shardDirs
+        ]
 
     @property
     def shardCount(self) -> int:
@@ -158,6 +163,9 @@ class ShardSearcher:
 
     def close(self) -> None:
         """Close all open shard file handles."""
+        for ti in self._termIndices:
+            if ti is not None:
+                ti.close()
         for f in (*self._postFiles, *self._posFiles, *self._docStoreFiles):
             if f is not None:
                 f.close()
@@ -171,7 +179,7 @@ class ShardSearcher:
     def lookupTerms(
         self, terms: set[str] | list[str]
     ) -> tuple[list[dict[str, TermBinEntry]], dict[str, int]]:
-        """Resolve TermBinEntry headers across all shards via a single pass per terms.bin."""
+        """Resolve TermBinEntry headers across shards via terms.idx (falls back to linear scan)."""
         uniq = set(terms)
         if not uniq:
             return [{} for _ in self._shardDirs], {}
@@ -179,8 +187,12 @@ class ShardSearcher:
         maxTermBytes = max(targetBytes)
         hitsByShard: list[dict[str, TermBinEntry]] = []
         globalDf: dict[str, int] = defaultdict(int)
-        for sDir in self._shardDirs:
-            found = _scanTermsBinFast(sDir, targetBytes, maxTermBytes)
+        for sDir, ti in zip(self._shardDirs, self._termIndices, strict=True):
+            found = (
+                ti.lookupMany(uniq)
+                if ti is not None
+                else _scanTermsBinFast(sDir, targetBytes, maxTermBytes)
+            )
             hitsByShard.append(found)
             for t, entry in found.items():
                 globalDf[t] += entry.docFreq
