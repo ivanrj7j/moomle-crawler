@@ -44,17 +44,29 @@ class URLFrontier:
         backoffFactor: float = config.BACKOFF_FACTOR,
         maxBackoffDelay: float = config.MAX_BACKOFF_DELAY,
         maxPolitePerHost: int | None = config.MAX_POLITE_PER_HOST,
+        fastLatencyMs: float = config.HOST_FAST_LATENCY_MS,
+        slowLatencyMs: float = config.HOST_SLOW_LATENCY_MS,
+        fastMinOkRate: float = config.HOST_FAST_MIN_OK_RATE,
+        fastBurstRatio: int = config.HOST_FAST_BURST_RATIO,
     ):
-        """Initialize the O(1) host-spread fast queue, low-priority queue, Mercator frontier, and seen set."""
+        """Initialize the O(1) latency-tiered fast queue, low-priority queue, Mercator frontier, and seen set."""
         self._context = context
         self._cooldown = cooldown
         self._fastPerPolite = max(1, fastPerPolite)
         self._fastWindow = fastWindow
+        self._fastLatencyMs = float(fastLatencyMs)
+        self._slowLatencyMs = float(slowLatencyMs)
+        self._fastMinOkRate = float(fastMinOkRate)
+        self._fastBurstRatio = max(1, fastBurstRatio)
         self._fastByHost: dict[str, deque[tuple[str, str, int]]] = {}
+        self._fastTierActive: deque[str] = deque()
+        self._fastTierSet: set[str] = set()
         self._fastActive: deque[str] = deque()
         self._fastWaiting: deque[str] = deque()
         self.fastCount = 0
         self.politeDropped = 0
+        self.demotedSlowHosts = 0
+        self.promotedFastHosts = 0
         self.lowPriorityQueue: deque[tuple[str, str, int]] = deque()
         self.politeFrontier = MercatorFrontier(
             f=f,
@@ -68,6 +80,32 @@ class URLFrontier:
         self.seen: set[str] = set()
         self._wakeup = asyncio.Event()
         self._fastStreak = 0
+        self._fastTierStreak = 0
+
+    def classifyHost(self, rawHost: str) -> str:
+        """Classify rawHost as 'fast', 'normal', or 'slow' using EWMA latency and ok rate."""
+        if self._context is None or not rawHost:
+            return "normal"
+        outcomes = self._context.hostOutcomes.get(rawHost)
+        avgMs = self._context.hostLatencyMs.get(rawHost)
+        if outcomes is None and avgMs is None:
+            return "normal"
+        if avgMs is not None and avgMs >= self._slowLatencyMs:
+            return "slow"
+        if outcomes is not None:
+            okCount, failCount, _streak = outcomes
+            total = okCount + failCount
+            if total >= 3 and (okCount / total) < 0.50:
+                return "slow"
+            if (
+                avgMs is not None
+                and avgMs <= self._fastLatencyMs
+                and okCount >= 1
+                and total > 0
+                and (okCount / total) >= self._fastMinOkRate
+            ):
+                return "fast"
+        return "normal"
 
     def isRateLimited(self, host: str) -> bool:
         """Return True if host is still within its 429 cooldown; expire stale entries."""
@@ -175,30 +213,71 @@ class URLFrontier:
         elif netloc in _LOW_PRIORITY_HOSTS or host in _LOW_PRIORITY_HOSTS:
             self.lowPriorityQueue.append((url, host, priority))
         else:
-            self._enqueueFast(url, host, priority)
+            tier = self.classifyHost(netloc)
+            if tier == "slow":
+                if netloc not in self._fastByHost:
+                    self.demotedSlowHosts += 1
+                self.lowPriorityQueue.append((url, host, priority))
+            else:
+                self._enqueueFast(url, netloc, host, priority, tier=tier)
 
         self._wakeup.set()
         return True
 
-    def _enqueueFast(self, url: str, host: str, priority: int) -> None:
-        """Append url to its host bucket in O(1) and schedule new hosts into the active ring."""
-        bucket = self._fastByHost.get(host)
+    def _activeRingSize(self) -> int:
+        return len(self._fastTierActive) + len(self._fastActive)
+
+    def _enqueueFast(
+        self,
+        url: str,
+        rawHost: str,
+        groupedHost: str,
+        priority: int,
+        tier: str = "normal",
+    ) -> None:
+        """Append url to its host bucket in O(1) and schedule into the latency-tiered rings."""
+        bucket = self._fastByHost.get(rawHost)
         if bucket is None:
             bucket = deque()
-            self._fastByHost[host] = bucket
-            if self._fastWindow is None or len(self._fastActive) < self._fastWindow:
-                self._fastActive.append(host)
+            self._fastByHost[rawHost] = bucket
+            if tier == "fast":
+                self._fastTierActive.append(rawHost)
+                self._fastTierSet.add(rawHost)
+            elif self._fastWindow is None or self._activeRingSize() < self._fastWindow:
+                self._fastActive.append(rawHost)
             else:
-                self._fastWaiting.append(host)
-        bucket.append((url, host, priority))
+                self._fastWaiting.append(rawHost)
+        bucket.append((url, groupedHost, priority))
         self.fastCount += 1
 
     def _refillFastActive(self) -> None:
-        """Pull waiting hosts into _fastActive up to _fastWindow in O(1) amortized time."""
+        """Pull waiting hosts into active rings up to _fastWindow in O(1) amortized time."""
         if self._fastWindow is None:
             return
-        while len(self._fastActive) < self._fastWindow and self._fastWaiting:
-            self._fastActive.append(self._fastWaiting.popleft())
+        while self._activeRingSize() < self._fastWindow and self._fastWaiting:
+            cand = self._fastWaiting.popleft()
+            bucket = self._fastByHost.get(cand)
+            if not bucket:
+                self._fastByHost.pop(cand, None)
+                continue
+            tier = self.classifyHost(cand)
+            if tier == "slow":
+                self.fastCount -= len(bucket)
+                self._fastByHost.pop(cand, None)
+                self.demotedSlowHosts += 1
+                self.lowPriorityQueue.extend(bucket)
+                continue
+            if tier == "fast":
+                self._fastTierActive.append(cand)
+                self._fastTierSet.add(cand)
+                self.promotedFastHosts += 1
+            else:
+                self._fastActive.append(cand)
+
+    @property
+    def fastTierHostCount(self) -> int:
+        """Return number of hosts currently active in the verified fast latency tier."""
+        return len(self._fastTierActive)
 
     @property
     def fastHostCount(self) -> int:
@@ -283,26 +362,51 @@ class URLFrontier:
                 self._fastStreak = 0
                 return url, True
 
-            # Pop one URL from the next host in the active ring so consecutive hits avoid the same host.
+            # Pop one URL from fast tier (preferred at fastBurstRatio:1) or normal ring.
             hasRateLimits = bool(self._context.rateLimitedHosts)
             hasDeadHosts = bool(self._context.deadHosts)
-            while self._fastActive:
-                host = self._fastActive.popleft()
-                bucket = self._fastByHost.get(host)
+            while self._fastTierActive or self._fastActive:
+                if self._fastTierActive and self._fastActive:
+                    fromFastTier = self._fastTierStreak < self._fastBurstRatio
+                else:
+                    fromFastTier = bool(self._fastTierActive)
+
+                ring = self._fastTierActive if fromFastTier else self._fastActive
+                rawHost = ring.popleft()
+                if fromFastTier:
+                    self._fastTierSet.discard(rawHost)
+
+                bucket = self._fastByHost.get(rawHost)
                 if not bucket:
-                    self._fastByHost.pop(host, None)
+                    self._fastByHost.pop(rawHost, None)
                     self._refillFastActive()
                     continue
 
-                if hasRateLimits and self.isRateLimited(host):
+                if hasDeadHosts and rawHost in self._context.deadHosts:
+                    self.fastCount -= len(bucket)
+                    self._fastByHost.pop(rawHost, None)
+                    self._refillFastActive()
+                    continue
+
+                groupedHost = bucket[0][1]
+                if hasRateLimits and self.isRateLimited(groupedHost):
                     # Demote the whole host bucket once instead of checking URL-by-URL.
                     self.fastCount -= len(bucket)
-                    self._fastByHost.pop(host, None)
+                    self._fastByHost.pop(rawHost, None)
                     for url, bHost, priority in bucket:
                         if not self.politeFrontier.push(
                             url, priority, host=bHost, dedup=False, notify=False
                         ):
                             self.politeDropped += 1
+                    self._refillFastActive()
+                    continue
+
+                tier = self.classifyHost(rawHost)
+                if tier == "slow":
+                    self.fastCount -= len(bucket)
+                    self._fastByHost.pop(rawHost, None)
+                    self.demotedSlowHosts += 1
+                    self.lowPriorityQueue.extend(bucket)
                     self._refillFastActive()
                     continue
 
@@ -316,11 +420,21 @@ class URLFrontier:
                     break
 
                 if bucket:
-                    self._fastActive.append(host)
+                    if tier == "fast":
+                        if not fromFastTier:
+                            self.promotedFastHosts += 1
+                        self._fastTierActive.append(rawHost)
+                        self._fastTierSet.add(rawHost)
+                    else:
+                        self._fastActive.append(rawHost)
                 else:
-                    self._fastByHost.pop(host, None)
+                    self._fastByHost.pop(rawHost, None)
                     self._refillFastActive()
 
                 if chosenUrl is not None:
                     self._fastStreak += 1
+                    if fromFastTier:
+                        self._fastTierStreak += 1
+                    else:
+                        self._fastTierStreak = 0
                     return chosenUrl, False

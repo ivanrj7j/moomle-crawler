@@ -39,6 +39,13 @@ COMPRESSION_LEVEL = 6
 FAST_REQUEST_RATIO = 4
 # Maximum number of distinct active hosts rotated through the fast-queue round-robin ring.
 FAST_WINDOW = 250
+# Latency-based dynamic tiering thresholds (EWMA ms and minimum ok ratio).
+HOST_FAST_LATENCY_MS = 800.0
+HOST_SLOW_LATENCY_MS = 2500.0
+HOST_FAST_MIN_OK_RATE = 0.80
+HOST_TIER_EWMA_ALPHA = 0.30
+# Fast-tier pops dispatched per normal/unseen pop when both tiers are non-empty.
+HOST_FAST_BURST_RATIO = 3
 # Base delay (seconds) between consecutive requests to a rate-limited host in MercatorFrontier.
 POLITENESS_DELAY = 0.8
 # Seconds a host remains in the polite queue after its most recent HTTP 429 response.

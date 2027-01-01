@@ -66,6 +66,19 @@ def _parseRetryAfter(value: str | None) -> float | None:
 
 
 class Requester:
+    def _recordLatency(self, url: str, elapsedMs: float) -> None:
+        """Update per-host EWMA request latency in milliseconds."""
+        if self._context is None:
+            return
+        rawHost = _rawHost(url)
+        if not rawHost or rawHost in self._context.deadHosts:
+            return
+        alpha = config.HOST_TIER_EWMA_ALPHA
+        prev = self._context.hostLatencyMs.get(rawHost)
+        self._context.hostLatencyMs[rawHost] = (
+            elapsedMs if prev is None else (alpha * elapsedMs + (1.0 - alpha) * prev)
+        )
+
     def _recordOutcome(
         self, url: str, ok: bool, hardFailure: bool = False
     ) -> str | None:
@@ -99,6 +112,7 @@ class Requester:
         if trippedReason is not None:
             self._context.deadHosts.add(rawHost)
             self._context.hostOutcomes.pop(rawHost, None)
+            self._context.hostLatencyMs.pop(rawHost, None)
             return (
                 f"Circuit breaker opened for {rawHost} "
                 f"({trippedReason}, ok={okCount}, fail={failCount})"
@@ -138,8 +152,13 @@ class Requester:
         Raises RequestFailed for non-2xx HTTP responses.
         """
         content = None
+        startedAt = time.perf_counter()
+        recordedLatency = False
         try:
             async with self.client.get(url) as response:
+                elapsedMs = (time.perf_counter() - startedAt) * 1000.0
+                self._recordLatency(url, elapsedMs)
+                recordedLatency = True
                 if response.status >= 200 and response.status < 300:
                     self._recordOutcome(url, ok=True)
                     if (
@@ -211,6 +230,8 @@ class Requester:
         except RequestFailed:
             raise
         except ClientConnectorDNSError as error:
+            if not recordedLatency:
+                self._recordLatency(url, (time.perf_counter() - startedAt) * 1000.0)
             breakerMsg = None
             if self._context is not None:
                 if _isPermanentDnsError(error):
@@ -218,6 +239,7 @@ class Requester:
                     if rawHost:
                         self._context.deadHosts.add(rawHost)
                         self._context.hostOutcomes.pop(rawHost, None)
+                        self._context.hostLatencyMs.pop(rawHost, None)
                 else:
                     breakerMsg = self._recordOutcome(url, ok=False, hardFailure=True)
             if self._context is not None and self._context.logger is not None:
@@ -231,6 +253,8 @@ class Requester:
                         breakerMsg, level="WARNING", source="requester"
                     )
         except Exception as error:
+            if not recordedLatency:
+                self._recordLatency(url, (time.perf_counter() - startedAt) * 1000.0)
             breakerMsg = self._recordOutcome(url, ok=False, hardFailure=True)
             if self._context is not None and self._context.logger is not None:
                 await self._context.logger.log(

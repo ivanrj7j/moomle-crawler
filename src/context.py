@@ -33,3 +33,4 @@ class Context:
     rateLimitedHosts: dict[str, float] = field(default_factory=dict)
     deadHosts: set[str] = field(default_factory=set)
     hostOutcomes: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    hostLatencyMs: dict[str, float] = field(default_factory=dict)
