@@ -40,8 +40,18 @@ _CLAIM_URLS_SQL = """
     picked AS (
         SELECT url_hash, rn
         FROM ranked
+        WHERE ($3::int IS NULL OR rn <= $3::int)
         ORDER BY rn ASC, priority ASC, discovered_at ASC
         LIMIT $1
+    ),
+    demoted AS (
+        UPDATE urls AS u
+        SET priority = LEAST(u.priority + 1, 10)::smallint
+        FROM ranked AS r
+        WHERE $3::int IS NOT NULL
+          AND r.rn > $3::int
+          AND u.url_hash = r.url_hash
+          AND u.priority < 10
     )
     UPDATE urls AS u
     SET status = 'queued', queued_at = now()
@@ -123,10 +133,13 @@ class KafkaWorker(Worker):
         dsn: str = config.DATABASE_URL,
         compressionType: str | None = None,
         claimWindowMultiplier: int = config.KAFKA_CLAIM_WINDOW_MULTIPLIER,
+        maxPerHost: int | None = config.KAFKA_CLAIM_MAX_PER_HOST,
         pool: asyncpg.Pool | None = None,
     ):
         """Initialize the refiller for mode ('urls' or 'raw_pages') with optional overrides."""
         defaults = _modeDefaults(mode)
+        if maxPerHost is not None and maxPerHost < 0:
+            raise ValueError("maxPerHost must be non-negative or None")
         super().__init__(concurrency=1)
         self.mode: KafkaWorkerMode = mode
         self._bootstrapServers = bootstrapServers
@@ -154,6 +167,9 @@ class KafkaWorker(Worker):
             else defaults["compressionType"]
         )
         self._claimWindowMultiplier = max(1, claimWindowMultiplier)
+        self._maxPerHost: int | None = (
+            maxPerHost if (maxPerHost is not None and maxPerHost > 0) else None
+        )
         self._logSource: str = defaults["logSource"]
         self._releaseStatus: str = defaults["releaseStatus"]
         self._itemLabel: str = defaults["itemLabel"]
@@ -301,7 +317,9 @@ class KafkaWorker(Worker):
                 max(limit * self._claimWindowMultiplier, 10_000), 50_000
             )
             async with self._pool.acquire() as conn:
-                rows = await conn.fetch(_CLAIM_URLS_SQL, limit, candidateLimit)
+                rows = await conn.fetch(
+                    _CLAIM_URLS_SQL, limit, candidateLimit, self._maxPerHost
+                )
             # Preserve round-robin host interleaving order when publishing to Kafka.
             return sorted(rows, key=lambda r: r["rn"])
 
@@ -408,11 +426,10 @@ class KafkaWorker(Worker):
                 )
                 timeout = self._refillInterval
             else:
-                # If we filled a full batch and may still be below targetActive, loop quickly.
+                # Loop quickly while actively filling a backlog below targetActive.
                 timeout = (
                     0.1
-                    if refilled >= self._refillBatchSize
-                    and self.lastActive < self._targetActive
+                    if refilled > 0 and self.lastActive < self._targetActive
                     else self._refillInterval
                 )
 

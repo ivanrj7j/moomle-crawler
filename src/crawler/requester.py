@@ -6,7 +6,13 @@ from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-from aiohttp import ClientConnectorDNSError, ClientSession, ClientTimeout, TCPConnector
+from aiohttp import (
+    AsyncResolver,
+    ClientConnectorDNSError,
+    ClientSession,
+    ClientTimeout,
+    TCPConnector,
+)
 
 import src.config as config
 
@@ -18,6 +24,18 @@ if TYPE_CHECKING:
 
 
 _HARD_FAIL_STATUSES = frozenset({401, 403, 405})
+
+
+def _isPermanentDnsError(error: BaseException) -> bool:
+    """Return True for NXDOMAIN-style errors rather than transient DNS timeouts."""
+    parts = [str(error).lower()]
+    osErr = getattr(error, "os_error", None)
+    if osErr is not None:
+        parts.append(str(osErr).lower())
+        if getattr(osErr, "strerror", None):
+            parts.append(str(osErr.strerror).lower())
+    combined = " ".join(parts)
+    return "domain name not found" in combined or "nxdomain" in combined
 
 
 def _rawHost(url: str) -> str:
@@ -97,10 +115,21 @@ class Requester:
     ):
         """Initialize an aiohttp ClientSession with default headers, timeout, connector limit, and optional context."""
         self._context = context
+        connectCap = min(float(timeout), 5.0)
+        sockReadCap = min(float(timeout), 10.0)
         self.client = ClientSession(
             headers=config.DEFAULT_HEADERS,
-            timeout=ClientTimeout(total=timeout),
-            connector=TCPConnector(limit=connectorLimit),
+            timeout=ClientTimeout(
+                total=timeout,
+                connect=connectCap,
+                sock_connect=connectCap,
+                sock_read=sockReadCap,
+            ),
+            connector=TCPConnector(
+                limit=connectorLimit,
+                resolver=AsyncResolver(timeout=connectCap, tries=2),
+                ttl_dns_cache=300,
+            ),
         )
 
     async def request(self, url: str):
@@ -182,17 +211,25 @@ class Requester:
         except RequestFailed:
             raise
         except ClientConnectorDNSError as error:
+            breakerMsg = None
             if self._context is not None:
-                rawHost = _rawHost(url)
-                if rawHost:
-                    self._context.deadHosts.add(rawHost)
-                    self._context.hostOutcomes.pop(rawHost, None)
+                if _isPermanentDnsError(error):
+                    rawHost = _rawHost(url)
+                    if rawHost:
+                        self._context.deadHosts.add(rawHost)
+                        self._context.hostOutcomes.pop(rawHost, None)
+                else:
+                    breakerMsg = self._recordOutcome(url, ok=False, hardFailure=True)
             if self._context is not None and self._context.logger is not None:
                 await self._context.logger.log(
                     f"Request error for {url}: {type(error).__name__}: {error}",
                     level="ERROR",
                     source="requester",
                 )
+                if breakerMsg is not None:
+                    await self._context.logger.log(
+                        breakerMsg, level="WARNING", source="requester"
+                    )
         except Exception as error:
             breakerMsg = self._recordOutcome(url, ok=False, hardFailure=True)
             if self._context is not None and self._context.logger is not None:

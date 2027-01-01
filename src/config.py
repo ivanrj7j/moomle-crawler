@@ -22,7 +22,7 @@ _loadDotEnv()
 # Total per-request timeout in seconds (connect + read + body).
 TIMEOUT = 15
 # Maximum number of concurrent HTTP requests in RequesterWorker.
-REQUESTER_CONCURRENCY = 125
+REQUESTER_CONCURRENCY = 250
 # Default HTTP headers sent with every crawl request.
 DEFAULT_HEADERS = {
     "User-Agent": "moomle/0.1.0 (educational search engine; https://github.com/ivanrj7j/moomle)"
@@ -38,7 +38,7 @@ COMPRESSION_LEVEL = 6
 # Number of fast-queue URLs dispatched per polite (429'd) URL when both queues are ready.
 FAST_REQUEST_RATIO = 4
 # Maximum number of distinct active hosts rotated through the fast-queue round-robin ring.
-FAST_WINDOW = 125
+FAST_WINDOW = 250
 # Base delay (seconds) between consecutive requests to a rate-limited host in MercatorFrontier.
 POLITENESS_DELAY = 0.8
 # Seconds a host remains in the polite queue after its most recent HTTP 429 response.
@@ -107,6 +107,8 @@ KAFKA_TARGET_ACTIVE_URLS = 100_000
 KAFKA_REFILL_BATCH_SIZE = 25_000
 # Multiplier applied to claim size to build a diverse host-interleaving candidate window in Postgres.
 KAFKA_CLAIM_WINDOW_MULTIPLIER = 2
+# Maximum URLs claimed per host from one Postgres candidate window (overflow is demoted in priority; None/0 disables).
+KAFKA_CLAIM_MAX_PER_HOST = 15
 # Seconds between Kafka backlog checks in the refiller loop.
 KAFKA_REFILL_INTERVAL = 5.0
 # Consumer group ID used by KafkaURLConsumerWorker (and queried by the refiller for lag).
